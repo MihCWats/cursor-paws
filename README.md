@@ -6,13 +6,19 @@
 
 A lightweight, cross-platform animated desktop pet & custom cursor companion for **Windows** and **macOS**—built from scratch with a zero-dependency 3D-projected HTML5 Canvas engine, procedural Web Audio sound synthesizer, and a tiny **~3.3 MB Tauri v2 (Rust)** native overlay.
 
-<p align="center">
-  <img src="assets/showcase-characters.png" alt="Cursor Paws — 11 Handcrafted 3D Characters and Matching Paw Cursors" width="100%" />
-</p>
+https://github.com/user-attachments/assets/1b50a0ab-8b2d-4cf5-b963-9ba188746912
 
-<p align="center">
-  <img src="assets/showcase-reactions.png" alt="Cursor Paws — Desktop Reactions Showcase" width="100%" />
-</p>
+---
+
+## Download & Install
+
+Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com/MihCWats/cursor-paws/releases):
+
+- **Windows 10 / 11:**
+  - **Portable (`cursor-paws-portable-windows-x64.exe`, ~3.3 MB):** No installer required—download and double-click to run! Uses Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
+  - **Installer (`.msi` / `-setup.exe`):** Standard Windows installer (also installs WebView2 automatically if missing).
+- **macOS:**
+  - **Disk Image (`.dmg`):** Drag `Cursor Paws.app` into Applications and launch. Uses Apple's built-in WKWebView with zero external dependencies.
 
 ---
 
@@ -33,17 +39,13 @@ A lightweight, cross-platform animated desktop pet & custom cursor companion for
   - Dirty-rect transparent compositing + adaptive FPS (`60fps` active → `24fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
   - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Sound Effects (off by default), White Outline, Hide Edge, Cursor mode, and Launch at Startup.
 
----
+<p align="center">
+  <img src="assets/showcase-characters.png" alt="Cursor Paws — 11 Handcrafted 3D Characters and Matching Paw Cursors" width="100%" />
+</p>
 
-## Download & Install
-
-Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com/MihCWats/cursor-paws/releases):
-
-- **Windows 10 / 11:**
-  - **Portable (`cursor-paws-portable-windows-x64.exe`, ~3.3 MB):** No installer required—download and double-click to run! Uses Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
-  - **Installer (`.msi` / `-setup.exe`):** Standard Windows installer (also installs WebView2 automatically if missing).
-- **macOS:**
-  - **Disk Image (`.dmg`):** Drag `Cursor Paws.app` into Applications and launch. Uses Apple's built-in WKWebView with zero external dependencies.
+<p align="center">
+  <img src="assets/showcase-reactions.png" alt="Cursor Paws — Desktop Reactions Showcase" width="100%" />
+</p>
 
 ---
 
