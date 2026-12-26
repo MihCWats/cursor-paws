@@ -6,7 +6,9 @@
 
 A lightweight, cross-platform animated desktop pet & custom cursor companion for **Windows** and **macOS**—built from scratch with a zero-dependency 3D-projected HTML5 Canvas engine, procedural Web Audio sound synthesizer, and a tiny **~3.3 MB Tauri v2 (Rust)** native overlay.
 
-https://github.com/user-attachments/assets/1b50a0ab-8b2d-4cf5-b963-9ba188746912
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/58a8c19e-c51d-41b5-9674-6c663632e0df" alt="Cursor Paws — Live Demo" width="100%" />
+</p>
 
 ---
 
