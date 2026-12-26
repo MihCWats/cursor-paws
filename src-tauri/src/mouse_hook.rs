@@ -27,19 +27,136 @@ pub fn start_mouse_hook(app: AppHandle) {
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::Duration;
     use tauri::{Manager, PhysicalPosition, PhysicalSize};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-        GetMessageW, GetWindowTextW, SetWindowPos, SetWindowsHookExW, TranslateMessage, HHOOK,
-        HWND_TOPMOST, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEWHEEL,
+        CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetCursorPos,
+        GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
+        SetWindowsHookExW, TranslateMessage, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV,
+        HHOOK, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEWHEEL, WS_EX_LAYERED,
+        WS_EX_TRANSPARENT,
     };
+
+    /// Checks whether a window belongs to a Windows 10/11 higher-Z-band Shell/XAML modal host
+    /// (OpenWith, Start Menu, Search, Quick Settings, Emoji/Clipboard, Snipping Tool, UAC, etc.)
+    /// OR an elevated/protected Admin process whose window Windows renders above normal overlays.
+    unsafe fn is_protected_system_overlay_hwnd(hwnd: HWND, self_pid: u32) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == self_pid {
+            return false;
+        }
+
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            // Access denied on PROCESS_QUERY_LIMITED_INFORMATION indicates an elevated/protected
+            // Windows or Administrator process (e.g. UAC, elevated Task Manager, protected Shell UI).
+            return true;
+        }
+
+        let mut path_buf = [0u16; 260];
+        let mut len: u32 = path_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc_handle);
+
+        if ok != 0 && len > 0 {
+            let full = String::from_utf16_lossy(&path_buf[..len as usize]).to_lowercase();
+            let exe = full.rsplit('\\').next().unwrap_or("");
+            const SHELL_OVERLAY_EXES: &[&str] = &[
+                "openwith.exe",
+                "screenclippinghost.exe",
+                "snippingtool.exe",
+                "startmenuexperiencehost.exe",
+                "shellexperiencehost.exe",
+                "shellhost.exe",
+                "searchhost.exe",
+                "searchapp.exe",
+                "textinputhost.exe",
+                "pickerhost.exe",
+                "credentialuibroker.exe",
+                "consent.exe",
+                "lockapp.exe",
+            ];
+            if SHELL_OVERLAY_EXES.contains(&exe) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Walks UP the Win32 Z-order from our `overlay_hwnd` (`GW_HWNDPREV`) to detect if ANY
+    /// visible, uncloaked, non-click-through window sits physically ON TOP of our overlay under
+    /// the cursor (e.g. Windows 11 "Open with -> Choose another app" / OpenWith.exe, Start Menu,
+    /// Quick Settings, Emoji Picker, Snipping Tool, UAC, Task Manager / elevated apps, tray menus).
+    unsafe fn is_cursor_occluded_by_higher_window(overlay_hwnd: HWND, pt: POINT, self_pid: u32) -> bool {
+        let mut cur = GetWindow(overlay_hwnd, GW_HWNDPREV);
+        let mut steps = 0_u32;
+        while !cur.is_null() && steps < 64 {
+            steps += 1;
+            if IsWindowVisible(cur) != 0 {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(cur, &mut pid);
+                if pid != self_pid {
+                    let mut cloaked: u32 = 0;
+                    let _ = DwmGetWindowAttribute(
+                        cur,
+                        DWMWA_CLOAKED as u32,
+                        &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    if cloaked == 0 {
+                        let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+                        let is_click_through = (ex & WS_EX_TRANSPARENT as isize) != 0
+                            && (ex & WS_EX_LAYERED as isize) != 0;
+                        let mut fully_transparent = false;
+                        if (ex & WS_EX_LAYERED as isize) != 0 {
+                            let mut alpha: u8 = 255;
+                            let mut flags: u32 = 0;
+                            if GetLayeredWindowAttributes(cur, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+                                && (flags & LWA_ALPHA) != 0
+                                && alpha < 8
+                            {
+                                fully_transparent = true;
+                            }
+                        }
+
+                        if !is_click_through && !fully_transparent {
+                            let mut rc: RECT = std::mem::zeroed();
+                            if GetWindowRect(cur, &mut rc) != 0 {
+                                let w = rc.right - rc.left;
+                                let h = rc.bottom - rc.top;
+                                if w > 4
+                                    && h > 4
+                                    && pt.x >= rc.left
+                                    && pt.x < rc.right
+                                    && pt.y >= rc.top
+                                    && pt.y < rc.bottom
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV);
+        }
+        false
+    }
 
     static SCROLL_ACCUM: AtomicI32 = AtomicI32::new(0);
 
@@ -180,48 +297,81 @@ pub fn start_mouse_hook(app: AppHandle) {
                 prev_r = r;
                 prev_m = m;
 
-                // Every ~120ms: check Snipping Tool cursor safety and keep the overlay HWND cleanly
-                // at the top of HWND_TOPMOST above newly opened topmost apps!
+                // Re-assert overlay at top of HWND_TOPMOST every ~120ms, and check every ~40ms whether
+                // a higher-Z-band Windows shell/elevated overlay (OpenWith, Start Menu, Snipping Tool,
+                // Task Manager, tray flyout, etc.) is sitting on top of our overlay under the cursor!
                 sys_check_tick = sys_check_tick.wrapping_add(1);
+                let overlay_hwnd: Option<HWND> = app
+                    .get_webview_window("overlay")
+                    .and_then(|ov| ov.hwnd().ok())
+                    .map(|h| h.0 as HWND);
+
                 if sys_check_tick % 6 == 0 {
-                    // Re-assert overlay at top of HWND_TOPMOST band (never activates or steals focus!)
-                    if let Some(overlay) = app.get_webview_window("overlay") {
-                        if let Ok(raw_hwnd) = overlay.hwnd() {
-                            SetWindowPos(
-                                raw_hwnd.0 as HWND,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                            );
+                    if let Some(ov_hwnd) = overlay_hwnd {
+                        SetWindowPos(
+                            ov_hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                        );
+                    }
+                }
+
+                if sys_check_tick % 2 == 0 {
+                    let self_pid = std::process::id();
+                    let cur_pt = POINT { x: prev_x, y: prev_y };
+                    let mut need_real_cursor = if let Some(ov_hwnd) = overlay_hwnd {
+                        prev_x != i32::MIN && is_cursor_occluded_by_higher_window(ov_hwnd, cur_pt, self_pid)
+                    } else {
+                        false
+                    };
+
+                    // Also check foreground window & window directly under cursor for Windows 10/11
+                    // higher-Z-band Shell modals (OpenWith.exe, Start Menu, Search, Quick Settings,
+                    // Snipping Tool, Emoji/Clipboard, UAC, elevated Admin apps) which GW_HWNDPREV
+                    // cannot always traverse across ZBID bands!
+                    if !need_real_cursor {
+                        let fg_hwnd = GetForegroundWindow();
+                        if is_protected_system_overlay_hwnd(fg_hwnd, self_pid) {
+                            need_real_cursor = true;
+                        } else if prev_x != i32::MIN {
+                            let hit = WindowFromPoint(cur_pt);
+                            if !hit.is_null() {
+                                let root = GetAncestor(hit, GA_ROOT);
+                                if is_protected_system_overlay_hwnd(root, self_pid) {
+                                    need_real_cursor = true;
+                                }
+                            }
+                        }
+
+                        if !need_real_cursor && !fg_hwnd.is_null() {
+                            let mut title_buf = [0u16; 128];
+                            let tlen = GetWindowTextW(fg_hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+                            let title = if tlen > 0 {
+                                String::from_utf16_lossy(&title_buf[..tlen as usize]).to_lowercase()
+                            } else {
+                                String::new()
+                            };
+                            let mut cls_buf = [0u16; 128];
+                            let clen = GetClassNameW(fg_hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+                            let cls = if clen > 0 {
+                                String::from_utf16_lossy(&cls_buf[..clen as usize]).to_lowercase()
+                            } else {
+                                String::new()
+                            };
+                            need_real_cursor = title.contains("snipping")
+                                || title.contains("screen clipping")
+                                || title.contains("open with")
+                                || cls.contains("snipping")
+                                || cls.contains("open with")
+                                || (cls.contains("xaml") && title.contains("capture"));
                         }
                     }
 
-                    let hwnd = GetForegroundWindow();
-                    if !hwnd.is_null() {
-                        // Detect Windows Snipping Tool / Screen Snipping overlay -> temporarily restore real OS cursor!
-                        let mut title_buf = [0u16; 128];
-                        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-                        let title = if tlen > 0 {
-                            String::from_utf16_lossy(&title_buf[..tlen as usize]).to_lowercase()
-                        } else {
-                            String::new()
-                        };
-                        let mut cls_buf = [0u16; 128];
-                        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
-                        let cls = if clen > 0 {
-                            String::from_utf16_lossy(&cls_buf[..clen as usize]).to_lowercase()
-                        } else {
-                            String::new()
-                        };
-                        let is_screenshot_overlay = title.contains("snipping")
-                            || title.contains("screen clipping")
-                            || cls.contains("snipping")
-                            || cls.contains("xaml") && title.contains("capture");
-                        crate::os_cursor::set_temp_suspended(is_screenshot_overlay);
-                    }
+                    crate::os_cursor::set_temp_suspended(need_real_cursor);
                 }
             }
 

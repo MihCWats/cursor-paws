@@ -1,6 +1,6 @@
 [package]
 name = "cursor-paws"
-version = "1.0.0"
+version = "1.0.1"
 description = "Cross-platform animated desktop pet and custom cursor companion for Windows and macOS"
 authors = ["MihCWats"]
 license = "MIT"
@@ -25,6 +25,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_LibraryLoader",
   "Win32_System_Registry",
+  "Win32_System_Threading",
 ] }
 
 [profile.release]
