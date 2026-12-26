@@ -1,0 +1,104 @@
+# Cursor Paws
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-f3c436.svg)](LICENSE)
+[![Platform: Windows & macOS](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-2b2b30.svg)](#download--install)
+[![Build](https://github.com/MihCWats/cursor-paws/actions/workflows/build.yml/badge.svg)](https://github.com/MihCWats/cursor-paws/actions/workflows/build.yml)
+
+A lightweight, cross-platform animated desktop pet & custom cursor companion for **Windows** and **macOS**—built from scratch with a zero-dependency 3D-projected HTML5 Canvas engine, procedural Web Audio sound synthesizer, and a tiny **~3.3 MB Tauri v2 (Rust)** native overlay.
+
+<p align="center">
+  <img src="assets/showcase-characters.png" alt="Cursor Paws — 11 Handcrafted 3D Characters and Matching Paw Cursors" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/showcase-reactions.png" alt="Cursor Paws — Desktop Reactions Showcase" width="100%" />
+</p>
+
+---
+
+## Highlights
+
+- **11 Handcrafted 3D Plush Characters**
+  - `Orange Tabby` *(default)*, `Black Cat`, `Tuxedo Cat`, `Calico Cat`, `Siamese Cat`, `Grey Tabby`, `Fox`, `Bunny`, `Bear`, `Puppy`, and `Santa Paws`—each with species-specific ears, continuous tapered spline tails, coat markings, and synthesized voices.
+- **Custom Cursors (Default: Red Laser Dot)**
+  - **Red Laser Dot:** Glowing red dot with fast-motion streak, click flare, and smooth power-down dim right before your pet falls asleep.
+  - **Character-Matched Cat Paw:** Sculpted 4-toe plush paw centered right on the click hotspot, automatically matching your active pet's real paw fur, toe beans, and contrast rim.
+  - **Normal Pointer:** Keep your standard OS cursor anytime.
+- **Expressive 3D Procedural Reactions**
+  - Move & Chase (`Walk` / `Run`), Left / Right / Middle Click (`Left Paw`, `Right Paw`, `Bear-Hug Both Paws`), Drag (`Drag` tightly tethered), Scroll Wheel (`Smooth Rolling Fur-Ball`), Gentle Petting Wiggle (`Purr & Hearts`), Hard Shake / Fast Circles (`Spin & Fall` with orbiting stars & vertigo spiral eyes), and Idle (`Sit` → `Lie Down` → `Sleep` with a `64px` anti-bump wake deadzone).
+- **Quick Hide & Scurry (Mouse-Only, Zero App Conflicts)**
+  - **Double-bump the top screen edge** (or left-click the system tray icon) to send your pet scurrying off-screen—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet right back!
+- **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
+  - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
+  - Dirty-rect transparent compositing + adaptive FPS (`60fps` active → `24fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
+  - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Sound Effects (off by default), White Outline, Hide Edge, Cursor mode, and Launch at Startup.
+
+---
+
+## Download & Install
+
+Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com/MihCWats/cursor-paws/releases):
+
+- **Windows 10 / 11:**
+  - **Portable (`cursor-paws-portable-windows-x64.exe`, ~3.3 MB):** No installer required—download and double-click to run! Uses Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
+  - **Installer (`.msi` / `-setup.exe`):** Standard Windows installer (also installs WebView2 automatically if missing).
+- **macOS:**
+  - **Disk Image (`.dmg`):** Drag `Cursor Paws.app` into Applications and launch. Uses Apple's built-in WKWebView with zero external dependencies.
+
+---
+
+## Controls & Shortcuts
+
+| Action | How |
+| --- | --- |
+| **Hide / Summon Pet** | Double-bump the **top screen edge** (configurable: Top / Left / Right / Off) or **Left-click** tray icon |
+| **Pause / Resume All** | `Ctrl+Alt+C` (Windows) / `Ctrl+Option+Cmd+C` (macOS) or Tray menu |
+| **Options & Characters** | **Right-click** the system tray / menu bar cat icon |
+| **Scroll Somersault** | Scroll the mouse wheel |
+| **Purr / Spin & Fall** | Gentle wiggle (2× in 5s) for Purr; fast shake/circles (2× in 5s) for Spin & Fall (20s cooldown) |
+
+---
+
+## Security, Privacy & SmartScreen FAQ
+
+- **100% offline & zero telemetry:** Cursor Paws makes zero network requests, collects zero data, and stores preferences solely in local app storage.
+- **Why does Windows use a mouse hook & cursor API?**
+  - Pointer position/clicks use lightweight `GetCursorPos` / `GetAsyncKeyState` polling, while scroll wheel uses a lock-free `WH_MOUSE_LL` atomic counter (`<5ns`, never blocks input).
+  - Custom cursor modes (`Red Laser Dot` / `Cat Paw`) temporarily replace standard OS cursors via `SetSystemCursor`, intentionally keep `OCR_CROSS` visible, auto-suspend during Windows Snipping Tool (`Win+Shift+S`), and always restore your system cursor on pause, quit, or panic.
+- **Unsigned binary notice (Windows SmartScreen / macOS Gatekeeper):**
+  - Pre-built open-source releases are currently unsigned, so Windows may show *"Windows protected your PC"* (**More info → Run anyway**) and macOS may ask you to allow the app in **System Settings → Privacy & Security**.
+  - Every release includes SHA-256 checksums, and you can inspect every line of code or build from source in minutes below.
+
+---
+
+## Build from Source
+
+Requires **Rust** (stable) and **Python 3** (no Node.js/npm required—the frontend is zero-bundler ES modules).
+
+```bash
+# 1. Generate app icons and bundle the overlay frontend into dist/
+python scripts/generate_icons.py
+python scripts/prepare_dist.py
+
+# 2. Build the standalone ~3.3 MB release executable
+cargo build --release --manifest-path src-tauri/Cargo.toml
+```
+
+The binary is output to `src-tauri/target/release/cursor-paws.exe` (Windows) or `src-tauri/target/release/cursor-paws` (macOS).
+
+To build native installers (`.msi` / `.exe` / `.dmg`):
+
+```bash
+cargo install tauri-cli --version "^2" --locked
+cargo tauri build
+```
+
+---
+
+## Contributing
+
+Contributions, new animal/character skins, animations, Linux support, and bug reports are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

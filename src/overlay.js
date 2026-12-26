@@ -1,0 +1,1099 @@
+// Low-CPU transparent full-screen native desktop overlay renderer (Windows + macOS via Tauri v2)
+// Supports all desktop reactions (Move, Left/Right/Middle Click, Drag, Scroll, Gentle Shake/Purr,
+// Hard Shake/Spin & Fall, Idle -> Sit & Sleep, Screen-Edge Double-Bump Hide) + Laser & Paw Cursors.
+
+import { getSkin, normalizeSkin } from './engine/skins.js';
+import { createBasePose, lerpPose } from './engine/skeleton.js';
+import { evaluateClip, getClip } from './engine/animations.js';
+import { renderCat } from './engine/renderer.js';
+import { drawCharacterPawCursor } from './engine/paw_cursor.js';
+import { TAU, clamp, lerp, lerpAngle, wrapAngle, easeInOutCubic } from './engine/math3d.js';
+import { CatSynth } from './audio/synth.js';
+
+const CANONICAL_FALL_YAW = Math.PI * 0.32;
+const COZY_REST_YAW_R = Math.PI * 0.28;
+const COZY_REST_YAW_L = Math.PI * 0.72;
+const WAKE_MOVE_DIST = 64;
+
+const PREFS_KEY = 'cursor-paws-prefs-v1';
+
+function loadSavedPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY) || localStorage.getItem('cat-cursor-prefs-v1');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePrefs(prefs) {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
+
+const canvas = document.getElementById('overlay-canvas');
+const ctx = canvas.getContext('2d', { alpha: true });
+const synth = new CatSynth();
+
+// Restore persisted preferences immediately on launch
+// Fresh installs default to: Orange Tabby, Red Laser Dot, Big (145%), Sound OFF
+const saved = loadSavedPrefs();
+let skin = normalizeSkin(saved?.skin || getSkin('marmalade'));
+let scale = typeof saved?.scale === 'number' ? saved.scale : 1.45;
+let stickerOutline = typeof saved?.outline === 'boolean' ? saved.outline : false;
+let cursorToy = saved?.cursorToy ? (saved.cursorToy === 'yarn' ? 'paw' : saved.cursorToy) : 'laser';
+let hideEdge = typeof saved?.hideEdge === 'string' ? saved.hideEdge : 'top';
+let followSpeed = typeof saved?.followSpeed === 'number' ? saved.followSpeed : 1.0;
+synth.setEnabled(typeof saved?.sound === 'boolean' ? saved.sound : false);
+if (typeof saved?.volume === 'number') synth.setVolume(saved.volume);
+
+let visible = true;
+let rafId = null;
+
+// Cat-only hide/summon state (keeps active cursor pointer untouched!)
+// 'shown' | 'scurrying_out' | 'hidden' | 'scurrying_in'
+let catHideState = 'shown';
+let scurryTarget = { x: -100, y: 200 };
+let scurryElapsed = 0;
+let lastPointerMoveAt = performance.now();
+
+const edgeBump = {
+  phase: 0, // 0 = idle, 1 = touching edge (bump #1), 2 = pulled back (armed for bump #2)
+  firstHitAt: 0,
+  cooldownUntil: 0,
+};
+
+const pointer = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
+const cat = {
+  x: window.innerWidth * 0.5 - 40,
+  y: window.innerHeight * 0.5,
+  vx: 0,
+  vy: 0,
+  yaw: Math.PI * 0.25,
+  clip: 'idle',
+  clipTime: 0,
+  oneShot: null,
+  oneShotTime: 0,
+  targetPoseYaw: null,
+  spinStartYaw: 0,
+  spinTotalDelta: TAU,
+  sleepCurlDir: 1,
+  sleepAnchor: null,
+  idleSeconds: 0,
+  scrollVel: 0,
+  rollPhase: 0,
+  dragging: false,
+  primeTell: null, // { type: 'dizzy' | 'purr', timer: seconds }
+  pose: createBasePose(),
+};
+
+// Dirty bounding rects keep transparent compositing feather-light!
+let prevCatRect = null;
+let prevCursorRect = null;
+
+// Cat Paw / Laser Pointer cursor state
+const cursorPaw = {
+  x: pointer.x,
+  y: pointer.y,
+  tilt: 0,
+  squish: 0,
+};
+const laserTrail = [];
+let laserFlare = 0;
+
+const shakeHistory = [];
+let lastFallTrigger = -Infinity;
+let lastPurrTrigger = -Infinity;
+let fallPrimeAt = -Infinity;
+let purrPrimeAt = -Infinity;
+let lastRollSound = 0;
+
+function persistCurrentPrefs() {
+  savePrefs({
+    skin,
+    scale,
+    sound: synth.enabled,
+    volume: synth.volume,
+    outline: stickerOutline,
+    cursorToy,
+    hideEdge,
+    followSpeed,
+  });
+}
+
+function notifyTrayCatHidden(isHidden) {
+  const emit = window.__TAURI__?.event?.emit;
+  if (emit) {
+    emit('overlay-cat-hidden', Boolean(isHidden)).catch(() => {});
+  }
+}
+
+function getHideEdgePoint(refX, refY, pad) {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const cx = clamp(refX, 44, w - 44);
+  const cy = clamp(refY, 44, h - 44);
+  if (hideEdge === 'top') return { x: cx, y: -pad };
+  if (hideEdge === 'left') return { x: -pad, y: cy };
+  if (hideEdge === 'right') return { x: w + pad, y: cy };
+  const candidates = [
+    { d: refX,     x: -pad,    y: cy },
+    { d: w - refX, x: w + pad, y: cy },
+    { d: refY,     x: cx,      y: -pad },
+    { d: h - refY, x: cx,      y: h + pad },
+  ];
+  candidates.sort((a, b) => a.d - b.d);
+  return { x: candidates[0].x, y: candidates[0].y };
+}
+
+function toggleCatHidden() {
+  if (catHideState === 'shown' || catHideState === 'scurrying_in') {
+    // Scurry off the configured trigger edge (top by default, matching the double-bump edge!)
+    const pad = Math.ceil(84 * scale);
+    scurryTarget = getHideEdgePoint(cat.x, cat.y, pad);
+    catHideState = 'scurrying_out';
+    scurryElapsed = 0;
+    cat.oneShot = null;
+    cat.primeTell = null;
+    cat.scrollVel = 0;
+    cat.dragging = false;
+    cat.idleSeconds = 0;
+    synth.playRollTick();
+    notifyTrayCatHidden(true);
+  } else {
+    // Summon right back in from that same edge near your cursor!
+    if (catHideState === 'hidden') {
+      const pad = Math.ceil(64 * scale);
+      const spawn = getHideEdgePoint(pointer.x, pointer.y, pad);
+      cat.x = spawn.x;
+      cat.y = spawn.y;
+      cat.vx = 0;
+      cat.vy = 0;
+      cat.yaw = Math.atan2(pointer.y - cat.y, pointer.x - cat.x);
+      cat.pose = createBasePose();
+    }
+    catHideState = 'scurrying_in';
+    scurryElapsed = 0;
+    cat.oneShot = null;
+    cat.idleSeconds = 0;
+    if (cursorToy === 'laser') laserFlare = 0.75; // crisp laser power-up flare as cat returns!
+    synth.playVoice(skin.voice, 1.06);
+    notifyTrayCatHidden(false);
+  }
+}
+
+function checkEdgeDoubleBump(lx, ly, now) {
+  if (!visible || hideEdge === 'off' || cat.dragging || now < edgeBump.cooldownUntil) return;
+
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  let dist = Infinity;
+  let inSpan = false;
+
+  if (hideEdge === 'top') {
+    inSpan = lx >= 0 && lx <= w;
+    dist = ly;
+  } else if (hideEdge === 'left') {
+    inSpan = ly >= 0 && ly <= h;
+    dist = lx;
+  } else if (hideEdge === 'right') {
+    inSpan = ly >= 0 && ly <= h;
+    dist = (w - 1) - lx;
+  }
+
+  const hit = inSpan && dist >= -4 && dist <= 3;
+  const pulledAway = dist >= 26;
+
+  if (edgeBump.phase === 0) {
+    if (hit) {
+      edgeBump.phase = 1;
+      edgeBump.firstHitAt = now;
+    }
+  } else if (edgeBump.phase === 1) {
+    if (now - edgeBump.firstHitAt > 900) {
+      edgeBump.phase = hit ? 1 : 0;
+      if (hit) edgeBump.firstHitAt = now;
+    } else if (pulledAway) {
+      edgeBump.phase = 2;
+    }
+  } else if (edgeBump.phase === 2) {
+    if (now - edgeBump.firstHitAt > 900) {
+      edgeBump.phase = hit ? 1 : 0;
+      if (hit) edgeBump.firstHitAt = now;
+    } else if (hit) {
+      edgeBump.phase = 0;
+      edgeBump.cooldownUntil = now + 750;
+      toggleCatHidden();
+    }
+  }
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  prevCatRect = null;
+  prevCursorRect = null;
+}
+window.addEventListener('resize', resize);
+resize();
+
+function triggerOneShot(clipId) {
+  cat.oneShot = clipId;
+  cat.oneShotTime = 0;
+  cat.idleSeconds = 0;
+  // Lock theatrical poses to guaranteed camera-friendly hero angles:
+  // - Purr / Meow: smoothly face directly toward the user!
+  // - Spin & Fall: smoothly spin 1 full turn + forward delta directly into CANONICAL_FALL_YAW
+  //   in one continuous transition before tipping over belly-up with both spiral eyes facing you!
+  if (clipId === 'purrAndTurn') {
+    cat.targetPoseYaw = Math.PI * 0.5;
+  } else if (clipId === 'spinAndFall') {
+    cat.targetPoseYaw = CANONICAL_FALL_YAW;
+    cat.spinStartYaw = wrapAngle(cat.yaw);
+    let extra = wrapAngle(CANONICAL_FALL_YAW - cat.spinStartYaw);
+    if (extra < 0) extra += TAU;
+    cat.spinTotalDelta = TAU + extra;
+  } else if (clipId === 'meow') {
+    cat.targetPoseYaw = Math.cos(cat.yaw) >= 0 ? Math.PI * 0.36 : Math.PI * 0.64;
+  } else {
+    cat.targetPoseYaw = null;
+  }
+}
+
+function recordShake(x, y, now) {
+  shakeHistory.push({ x, y, t: now });
+  while (shakeHistory.length && now - shakeHistory[0].t > 780) shakeHistory.shift();
+  if (shakeHistory.length < 5) return;
+
+  const refWidth = Math.max(800, window.innerWidth);
+  let accumTurn = 0;
+  let burstDist = 0;
+  let burstStart = null;
+  let prevHeading = null;
+
+  for (let i = 1; i < shakeHistory.length; i++) {
+    const a = shakeHistory[i - 1];
+    const b = shakeHistory[i];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const seg = Math.hypot(dx, dy);
+    if (seg > 4) {
+      if (burstStart === null) burstStart = a.t;
+      burstDist += seg;
+      const heading = Math.atan2(dy, dx);
+      if (prevHeading !== null) {
+        accumTurn += Math.abs(wrapAngle(heading - prevHeading));
+      }
+      prevHeading = heading;
+    }
+  }
+
+  if (burstStart === null || accumTurn < 3.0) return;
+
+  const burstMs = Math.max(60, now - burstStart);
+  const burstSpeedNorm = ((burstDist / burstMs) * 1000) / refWidth;
+  const distNorm = burstDist / refWidth;
+
+  const fallTurnReq = 8.2;
+  const fallSpeedReq = 0.68;
+  const fallDistReq = 0.24;
+  const purrTurnReq = 5.2;
+
+  // Hard shake / fast circles -> 2-in-5s Prime + Trigger (with 20s cooldown)
+  if (accumTurn >= fallTurnReq && burstSpeedNorm >= fallSpeedReq && distNorm >= fallDistReq) {
+    if (cat.oneShot !== 'spinAndFall' && now - lastFallTrigger >= 20000) {
+      const sincePrime = now - fallPrimeAt;
+      if (sincePrime >= 380 && sincePrime <= 5000) {
+        // Burst #2 within 5s -> fire full Spin & Fall!
+        fallPrimeAt = -Infinity;
+        lastFallTrigger = now;
+        shakeHistory.length = 0;
+        cat.primeTell = null;
+        triggerOneShot('spinAndFall');
+        synth.playDizzy();
+      } else if (sincePrime > 5000) {
+        // Burst #1 -> arm 5s window + subtle dizzy eye-flash micro-tell!
+        fallPrimeAt = now;
+        shakeHistory.length = 0;
+        cat.primeTell = { type: 'dizzy', timer: 0.45 };
+      }
+    }
+    return;
+  }
+
+  // Gentle slow petting wiggle -> 2-in-5s Prime + Trigger (with 20s cooldown)
+  if (now - lastPurrTrigger < 20000 || now - lastFallTrigger < 4000) return;
+  if (accumTurn >= purrTurnReq && distNorm >= 0.08 && burstSpeedNorm >= 0.08 && burstSpeedNorm < Math.min(0.5, fallSpeedReq * 0.72) && burstMs >= 320) {
+    const sincePrime = now - purrPrimeAt;
+    if (sincePrime >= 380 && sincePrime <= 5000) {
+      // Burst #2 within 5s -> fire full Purr & Turn!
+      purrPrimeAt = -Infinity;
+      lastPurrTrigger = now;
+      shakeHistory.length = 0;
+      cat.primeTell = null;
+      triggerOneShot('purrAndTurn');
+      synth.playPurr();
+    } else if (sincePrime > 5000) {
+      // Burst #1 -> arm 5s window + cute happy squint & ear-perk micro-tell!
+      purrPrimeAt = now;
+      shakeHistory.length = 0;
+      cat.primeTell = { type: 'purr', timer: 0.5 };
+    }
+  }
+}
+
+function startLoop() {
+  if (rafId !== null) return;
+  lastRenderTime = performance.now();
+  rafId = requestAnimationFrame(loop);
+}
+
+function stopLoop() {
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+}
+
+async function connectTauriEvents() {
+  const listen = window.__TAURI__?.event?.listen;
+  const emit = window.__TAURI__?.event?.emit;
+  if (!listen) return;
+
+  // Inform Rust immediately of all restored preferences so every tray checkmark & OS cursor syncs on startup!
+  if (emit) {
+    emit('overlay-init-prefs', {
+      skinId: skin.id,
+      scale,
+      followSpeed,
+      cursorToy,
+      hideEdge,
+      sound: synth.enabled,
+      outline: stickerOutline,
+    }).catch(() => {});
+  }
+
+  await listen('pet-monitor-changed', (e) => {
+    const { x, y } = e.payload;
+    const isMac = navigator.platform.toLowerCase().includes('mac');
+    const dpr = isMac ? 1 : (window.devicePixelRatio || 1);
+    resize();
+    const lx = x / dpr;
+    const ly = y / dpr;
+    pointer.x = lx;
+    pointer.y = ly;
+    edgeBump.phase = 0;
+    if (catHideState === 'shown') {
+      // Bring the pet smoothly onto the new monitor right next to where your cursor entered!
+      cat.x = clamp(lx - Math.cos(cat.yaw) * 44 * scale, 24, Math.max(24, window.innerWidth - 24));
+      cat.y = clamp(ly - Math.sin(cat.yaw) * 44 * scale, 24, Math.max(24, window.innerHeight - 24));
+      cat.idleSeconds = 0;
+      cat.sleepAnchor = null;
+      prevCatRect = null;
+    }
+  });
+
+  await listen('pet-pointer', (e) => {
+    const { x, y } = e.payload;
+    const isMac = navigator.platform.toLowerCase().includes('mac');
+    const dpr = isMac ? 1 : (window.devicePixelRatio || 1);
+    const lx = x / dpr;
+    const ly = y / dpr;
+    const now = performance.now();
+    checkEdgeDoubleBump(lx, ly, now);
+    if (Math.hypot(lx - pointer.x, ly - pointer.y) > 3) {
+      lastPointerMoveAt = now;
+      if (catHideState === 'shown') {
+        const resting = cat.clip === 'sleep' || cat.clip === 'lieDown';
+        if (resting) {
+          if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
+          const wakeDist = Math.hypot(lx - cat.sleepAnchor.x, ly - cat.sleepAnchor.y);
+          if (wakeDist >= WAKE_MOVE_DIST) {
+            cat.idleSeconds = 0;
+            cat.clip = 'idle';
+            cat.sleepAnchor = null;
+            if (cursorToy === 'laser') laserFlare = 0.75; // crisp laser wake-up ignition flare!
+          }
+        } else {
+          if (cat.idleSeconds > 4.5 && cursorToy === 'laser') {
+            laserFlare = 0.75;
+          }
+          if (!cat.dragging) {
+            recordShake(lx, ly, now);
+          }
+        }
+      }
+    }
+    pointer.x = lx;
+    pointer.y = ly;
+  });
+
+  await listen('pet-click', (e) => {
+    if (!visible) return;
+    // Click squish on Cat Paw / bright pulse flare on Laser Pointer (works even when cat is hidden!)
+    if (cursorToy === 'paw') cursorPaw.squish = 1;
+    if (cursorToy === 'laser') laserFlare = 1;
+
+    if (catHideState !== 'shown') return;
+    cat.sleepAnchor = null;
+    const btn = e.payload?.button || 'left';
+    if (btn === 'left') {
+      triggerOneShot('leftPaw');
+      synth.playSwat(false);
+    } else if (btn === 'right') {
+      triggerOneShot('rightPaw');
+      synth.playSwat(false);
+    } else {
+      triggerOneShot('bothPaws');
+      synth.playSwat(true);
+    }
+  });
+
+  await listen('pet-drag', (e) => {
+    if (catHideState !== 'shown') {
+      cat.dragging = false;
+      return;
+    }
+    cat.dragging = Boolean(e.payload);
+    if (cat.dragging) {
+      cat.idleSeconds = 0;
+      cat.oneShot = null;
+      cat.sleepAnchor = null;
+    }
+  });
+
+  await listen('pet-scroll', (e) => {
+    if (!visible || catHideState !== 'shown') return;
+    const rawDelta = e.payload?.delta || -120;
+    const dir = rawDelta > 0 ? -1 : 1;
+    const impulse = dir * clamp(Math.abs(rawDelta) / 120, 0.45, 1.8) * 2.2;
+    cat.scrollVel = clamp(cat.scrollVel * 0.45 + impulse, -3.6, 3.6);
+    cat.idleSeconds = 0;
+    cat.sleepAnchor = null;
+    const now = performance.now();
+    if (now - lastRollSound > 180) {
+      synth.playRollTick();
+      lastRollSound = now;
+    }
+  });
+
+  await listen('tray-set-speed', (e) => {
+    const next = Number(e.payload);
+    if (!Number.isNaN(next) && next >= 0.5 && next <= 2.5) {
+      followSpeed = next;
+      persistCurrentPrefs();
+    }
+  });
+
+  await listen('tray-set-cursor-toy', (e) => {
+    const raw = String(e.payload || 'none');
+    cursorToy = raw === 'yarn' ? 'paw' : raw;
+    persistCurrentPrefs();
+    laserTrail.length = 0;
+    if (prevCursorRect) {
+      ctx.clearRect(prevCursorRect.x, prevCursorRect.y, prevCursorRect.w, prevCursorRect.h);
+      prevCursorRect = null;
+    }
+  });
+
+  await listen('tray-set-scale', (e) => {
+    const next = Number(e.payload);
+    if (!Number.isNaN(next) && next >= 0.4 && next <= 2.5) {
+      scale = next;
+      persistCurrentPrefs();
+      // Full clear once when shrinking so no stale pixels remain outside smaller dirty rect
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+      prevCatRect = null;
+    }
+  });
+
+  await listen('tray-toggle-hide-cat', () => {
+    if (!visible) return;
+    toggleCatHidden();
+  });
+
+  await listen('tray-set-hide-edge', (e) => {
+    const mode = String(e.payload || 'top');
+    if (['top', 'left', 'right', 'off'].includes(mode)) {
+      hideEdge = mode;
+      edgeBump.phase = 0;
+      persistCurrentPrefs();
+    }
+  });
+
+  await listen('tray-select-skin', (e) => {
+    skin = normalizeSkin(getSkin(e.payload));
+    persistCurrentPrefs();
+    if (catHideState === 'hidden' || catHideState === 'scurrying_out') {
+      toggleCatHidden();
+      return;
+    }
+    triggerOneShot('meow');
+    synth.playVoice(skin.voice);
+  });
+
+  await listen('tray-toggle-sound', (e) => {
+    synth.setEnabled(Boolean(e.payload));
+    persistCurrentPrefs();
+  });
+
+  await listen('tray-toggle-outline', (e) => {
+    stickerOutline = Boolean(e.payload);
+    persistCurrentPrefs();
+  });
+
+  await listen('pet-toggle', (e) => {
+    visible = Boolean(e.payload);
+    if (!visible) {
+      stopLoop();
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+      prevCatRect = null;
+      prevCursorRect = null;
+    } else {
+      startLoop();
+    }
+  });
+}
+
+connectTauriEvents();
+
+window.addEventListener('pointermove', (e) => {
+  const now = performance.now();
+  checkEdgeDoubleBump(e.clientX, e.clientY, now);
+  if (Math.hypot(e.clientX - pointer.x, e.clientY - pointer.y) > 2) {
+    lastPointerMoveAt = now;
+  }
+  pointer.x = e.clientX;
+  pointer.y = e.clientY;
+});
+
+let lastRenderTime = performance.now();
+
+function renderCursorToy(dt, now, allowSleepDim) {
+  if (cursorToy === 'none') return;
+
+  // When the cat is hidden off-screen, render a crisp, high-contrast white pointer dot
+  // (pure white core + subtle dark rim & halo) so it stays effortless to see on both light & dark apps!
+  if (catHideState === 'hidden') {
+    laserFlare *= Math.exp(-10 * dt);
+    cursorPaw.squish *= Math.exp(-12 * dt);
+    prevCursorRect = drawHiddenWhitePointer(ctx, pointer.x, pointer.y, Math.max(laserFlare, cursorPaw.squish));
+    return;
+  }
+
+  if (cursorToy === 'paw') {
+    const px = pointer.x;
+    const py = pointer.y;
+    const mdx = px - cursorPaw.x;
+    cursorPaw.x = px;
+    cursorPaw.y = py;
+    cursorPaw.tilt = lerp(cursorPaw.tilt, clamp(mdx * 0.018, -0.25, 0.25), 1 - Math.exp(-14 * dt));
+    cursorPaw.squish *= Math.exp(-13 * dt);
+    if (catHideState === 'scurrying_out') {
+      const fadeT = clamp(scurryElapsed / 0.30, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = 1 - fadeT;
+      const r1 = drawCharacterPawCursor(ctx, px, py, skin, {
+        tilt: cursorPaw.tilt,
+        squish: cursorPaw.squish,
+        stickerOutline,
+      });
+      ctx.restore();
+      ctx.save();
+      ctx.globalAlpha = fadeT;
+      const r2 = drawHiddenWhitePointer(ctx, px, py, cursorPaw.squish * 0.4);
+      ctx.restore();
+      const minX = Math.min(r1.x, r2.x);
+      const minY = Math.min(r1.y, r2.y);
+      const maxX = Math.max(r1.x + r1.w, r2.x + r2.w);
+      const maxY = Math.max(r1.y + r1.h, r2.y + r2.h);
+      prevCursorRect = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    } else {
+      prevCursorRect = drawCharacterPawCursor(ctx, px, py, skin, {
+        tilt: cursorPaw.tilt,
+        squish: cursorPaw.squish,
+        stickerOutline,
+      });
+    }
+  } else if (cursorToy === 'laser') {
+    laserFlare *= Math.exp(-10 * dt);
+    const lx = pointer.x;
+    const ly = pointer.y;
+    const last = laserTrail[laserTrail.length - 1];
+    if (!last || Math.hypot(lx - last.x, ly - last.y) > 2.5) {
+      laserTrail.push({ x: lx, y: ly, life: 0.14 });
+      if (laserTrail.length > 10) laserTrail.shift();
+    }
+    for (let i = laserTrail.length - 1; i >= 0; i--) {
+      laserTrail[i].life -= dt;
+      if (laserTrail[i].life <= 0) laserTrail.splice(i, 1);
+    }
+    if (catHideState === 'scurrying_out') {
+      const fadeT = clamp(scurryElapsed / 0.30, 0, 1);
+      const r1 = drawLaserPointer(ctx, lx, ly, laserTrail, laserFlare * (1 - fadeT), now * 0.001, lerp(1.0, 0.2, fadeT));
+      ctx.save();
+      ctx.globalAlpha = fadeT;
+      const r2 = drawHiddenWhitePointer(ctx, lx, ly, laserFlare * 0.4);
+      ctx.restore();
+      const minX = Math.min(r1.x, r2.x);
+      const minY = Math.min(r1.y, r2.y);
+      const maxX = Math.max(r1.x + r1.w, r2.x + r2.w);
+      const maxY = Math.max(r1.y + r1.h, r2.y + r2.h);
+      prevCursorRect = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    } else {
+      // Laser powers down smoothly right before cat lies down to sleep (4.5s -> 6.8s idle)
+      let laserPower = 1.0;
+      if (catHideState === 'scurrying_in') {
+        laserPower = lerp(0.45, 1.0, clamp(scurryElapsed / 0.24, 0, 1));
+      } else if (allowSleepDim && cat.idleSeconds > 4.5) {
+        const fadeT = clamp((cat.idleSeconds - 4.5) / 2.3, 0, 1);
+        const flicker = fadeT < 0.35 ? 1 - Math.abs(Math.sin(now * 0.03)) * 0.25 * (1 - fadeT / 0.35) : 1;
+        laserPower = lerp(1.0, 0.16, fadeT * fadeT) * flicker;
+      }
+      prevCursorRect = drawLaserPointer(ctx, lx, ly, laserTrail, laserFlare, now * 0.001, laserPower);
+    }
+  }
+}
+
+function loop(now) {
+  if (!visible) {
+    rafId = null;
+    return;
+  }
+  rafId = requestAnimationFrame(loop);
+
+  const cursorRecentlyMoved = now - lastPointerMoveAt < 240;
+  const isScurrying = catHideState === 'scurrying_out' || catHideState === 'scurrying_in';
+
+  // Ultra-low-CPU path when the cat is hidden off-screen (still keeps Laser/Paw cursor buttery smooth!)
+  if (catHideState === 'hidden') {
+    const toyActive =
+      cursorToy !== 'none' &&
+      (cursorRecentlyMoved || cursorPaw.squish > 0.02 || laserFlare > 0.02 || laserTrail.length > 0);
+    const minHiddenInterval = toyActive ? 16 : cursorToy !== 'none' ? 41 : 120;
+    const elapsedMs = now - lastRenderTime;
+    if (elapsedMs < minHiddenInterval) return;
+
+    const dt = Math.min(0.08, elapsedMs * 0.001);
+    lastRenderTime = now;
+
+    if (prevCatRect) {
+      ctx.clearRect(prevCatRect.x, prevCatRect.y, prevCatRect.w, prevCatRect.h);
+      prevCatRect = null;
+    }
+    if (prevCursorRect) {
+      ctx.clearRect(prevCursorRect.x, prevCursorRect.y, prevCursorRect.w, prevCursorRect.h);
+      prevCursorRect = null;
+    }
+
+    renderCursorToy(dt, now, false);
+    return;
+  }
+
+  const isActive =
+    isScurrying ||
+    cursorPaw.squish > 0.02 ||
+    laserFlare > 0.02 ||
+    laserTrail.length > 0 ||
+    cat.dragging ||
+    cat.oneShot !== null ||
+    cat.clip === 'walk' ||
+    cat.clip === 'lieDown' ||
+    Math.abs(cat.scrollVel) > 0.14 ||
+    Math.hypot(cat.vx, cat.vy) > 12 ||
+    Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > 42 * scale;
+
+  const minInterval = isActive ? 16 : cat.clip === 'sleep' ? 66 : 41;
+  const elapsedMs = now - lastRenderTime;
+  if (elapsedMs < minInterval) return;
+
+  const dt = Math.min(0.08, elapsedMs * 0.001);
+  lastRenderTime = now;
+
+  // Dirty-rect clearing (only clear cat & pointer regions!)
+  if (prevCatRect) ctx.clearRect(prevCatRect.x, prevCatRect.y, prevCatRect.w, prevCatRect.h);
+  if (prevCursorRect) {
+    ctx.clearRect(prevCursorRect.x, prevCursorRect.y, prevCursorRect.w, prevCursorRect.h);
+    prevCursorRect = null;
+  }
+
+  // Base visual size bumped +15% (1.265x at Normal 100%, with all size presets scaling proportionally!)
+  const renderScale = 1.1 * 1.15 * scale;
+
+  // Handle snappy Scurry Off-Screen / Scurry Back In animation!
+  if (isScurrying) {
+    scurryElapsed += dt;
+    const goalX = catHideState === 'scurrying_out' ? scurryTarget.x : pointer.x;
+    const goalY = catHideState === 'scurrying_out' ? scurryTarget.y : pointer.y;
+    const sdx = goalX - cat.x;
+    const sdy = goalY - cat.y;
+    const sdist = Math.hypot(sdx, sdy) || 1;
+    const sprintSpeed = (catHideState === 'scurrying_out' ? 880 : 780) * clamp(followSpeed || 1.0, 0.85, 1.8);
+    cat.vx = (sdx / sdist) * sprintSpeed;
+    cat.vy = (sdy / sdist) * sprintSpeed;
+    cat.x += cat.vx * dt;
+    cat.y += cat.vy * dt;
+    cat.yaw = lerpAngle(cat.yaw, Math.atan2(sdy, sdx), 1 - Math.exp(-22 * dt));
+    cat.sleepCurlDir = Math.cos(cat.yaw) >= 0 ? 1 : -1;
+
+    if (catHideState === 'scurrying_out') {
+      if (sdist < 22 || scurryElapsed > 2.4) {
+        catHideState = 'hidden';
+        prevCatRect = null;
+        renderCursorToy(dt, now, false);
+        return;
+      }
+    } else {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const inside = cat.x >= 32 && cat.x <= w - 32 && cat.y >= 32 && cat.y <= h - 32;
+      if (inside && (sdist < 110 * scale || scurryElapsed > 0.65)) {
+        catHideState = 'shown';
+      }
+    }
+
+    cat.clip = 'run';
+    cat.clipTime += dt * 1.95;
+    const runU = (cat.clipTime / getClip('run').duration) % 1;
+    const evaluated = evaluateClip('run', runU, now * 0.001, cat.sleepCurlDir);
+    cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-18 * dt));
+    cat.pose.fx.time = now * 0.001;
+
+    renderCat(ctx, cat.pose, skin, {
+      x: cat.x,
+      y: cat.y,
+      scale: renderScale,
+      yaw: cat.yaw,
+      showShadow: true,
+      showFx: true,
+      stickerOutline,
+    });
+    // Always draw pointer ON TOP of the cat so the cursor can never go under the cat!
+    renderCursorToy(dt, now, false);
+    const rx = Math.ceil(105 * renderScale);
+    const ryTop = Math.ceil(125 * renderScale);
+    const ryBot = Math.ceil(46 * renderScale);
+    prevCatRect = {
+      x: Math.floor(cat.x - rx),
+      y: Math.floor(cat.y - ryTop),
+      w: rx * 2,
+      h: ryTop + ryBot,
+    };
+    return;
+  }
+
+  const goalX = pointer.x;
+  const goalY = pointer.y;
+  const dx = goalX - cat.x;
+  const dy = goalY - cat.y;
+  const dist = Math.hypot(dx, dy);
+  const stopRadius = cat.dragging ? 28 * scale : 42 * scale;
+
+  const isRestingAsleep =
+    (cat.clip === 'sleep' || cat.clip === 'lieDown') &&
+    cat.sleepAnchor !== null &&
+    Math.hypot(pointer.x - cat.sleepAnchor.x, pointer.y - cat.sleepAnchor.y) < WAKE_MOVE_DIST;
+
+  const canMove = !isRestingAsleep && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
+  let speed = 0;
+
+  if (cat.dragging) {
+    // Stay glued right behind the cursor with zero max-speed lag so front paws never fall behind!
+    const dragOffset = 22 * scale;
+    const prevX = cat.x;
+    const prevY = cat.y;
+    if (dist > 4) {
+      cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-24 * dt));
+    }
+    const anchorX = goalX - Math.cos(cat.yaw) * dragOffset;
+    const anchorY = goalY - Math.sin(cat.yaw) * dragOffset;
+    const snap = 1 - Math.exp(-34 * dt);
+    cat.x = lerp(cat.x, anchorX, snap);
+    cat.y = lerp(cat.y, anchorY, snap);
+    // Hard tether clamp so even an instant flick across the screen never leaves the cat behind
+    const remDx = goalX - cat.x;
+    const remDy = goalY - cat.y;
+    const remDist = Math.hypot(remDx, remDy);
+    if (remDist > dragOffset + 8) {
+      cat.x = goalX - (remDx / remDist) * (dragOffset + 8);
+      cat.y = goalY - (remDy / remDist) * (dragOffset + 8);
+    }
+    cat.vx = (cat.x - prevX) / Math.max(0.008, dt);
+    cat.vy = (cat.y - prevY) / Math.max(0.008, dt);
+    speed = Math.hypot(cat.vx, cat.vy);
+    cat.idleSeconds = 0;
+  } else if (canMove && dist > stopRadius) {
+    // Adjustable pursuit speed: Normal (1.0x) boosted +20% with Chill/Fast/Turbo scaling proportionally!
+    const spdMult = clamp(followSpeed || 1.0, 0.5, 2.4) * 1.2;
+    const desired = clamp((dist - stopRadius) * 6.4 * spdMult, 140 * spdMult, 700 * spdMult);
+    const blendV = 1 - Math.exp(-15 * Math.min(1.6, spdMult) * dt);
+    cat.vx = lerp(cat.vx, (dx / dist) * desired, blendV);
+    cat.vy = lerp(cat.vy, (dy / dist) * desired, blendV);
+    cat.x += cat.vx * dt;
+    cat.y += cat.vy * dt;
+    speed = Math.hypot(cat.vx, cat.vy);
+    cat.yaw = lerpAngle(cat.yaw, Math.atan2(cat.vy, cat.vx), 1 - Math.exp(-17 * Math.min(1.6, spdMult) * dt));
+    cat.idleSeconds = 0;
+  } else {
+    const damp = Math.exp(-14 * dt);
+    cat.vx *= damp;
+    cat.vy *= damp;
+    if (Math.abs(cat.vx) < 0.5) cat.vx = 0;
+    if (Math.abs(cat.vy) < 0.5) cat.vy = 0;
+    cat.x += cat.vx * dt;
+    cat.y += cat.vy * dt;
+    speed = Math.hypot(cat.vx, cat.vy);
+  }
+
+  // Smoothly align facing yaw to guaranteed camera-friendly hero angles:
+  // 1) During Purr / Meow -> locked hero yaw (Spin & Fall drives its own seamless full-turn spin below!)
+  // 2) Before Sitting / Lying Down / Sleeping -> turn ONCE to the matching 3/4 front angle
+  //    (+0.28*PI right or +0.72*PI left) so Sit melts directly into front-facing Sleep with ZERO second turn!
+  const prevYaw = cat.yaw;
+  if (cat.oneShot && cat.oneShot !== 'spinAndFall' && cat.targetPoseYaw !== null) {
+    cat.yaw = lerpAngle(cat.yaw, cat.targetPoseYaw, 1 - Math.exp(-16 * dt));
+  } else if (!cat.dragging && !cat.oneShot && speed < 18) {
+    if (cat.clip === 'sit' || cat.clip === 'lieDown' || cat.clip === 'sleep' || cat.idleSeconds > 2.4) {
+      const restYaw = cat.sleepCurlDir >= 0 ? COZY_REST_YAW_R : COZY_REST_YAW_L;
+      cat.yaw = lerpAngle(cat.yaw, restYaw, 1 - Math.exp(-5.5 * dt));
+    } else {
+      cat.sleepCurlDir = Math.cos(cat.yaw) >= 0 ? 1 : -1;
+    }
+  } else if (speed >= 18) {
+    cat.sleepCurlDir = Math.cos(cat.yaw) >= 0 ? 1 : -1;
+  }
+  const turnSpeed = Math.abs(wrapAngle(cat.yaw - prevYaw)) / Math.max(0.008, dt);
+
+  // Choose clip
+  let targetClip = 'idle';
+  let targetU = 0;
+
+  if (Math.abs(cat.scrollVel) > 0.14) {
+    cat.rollPhase = ((cat.rollPhase + cat.scrollVel * dt) % 1 + 1) % 1;
+    cat.scrollVel *= Math.exp(-3.8 * dt);
+    targetClip = 'roll';
+    targetU = cat.rollPhase;
+  } else if (cat.oneShot) {
+    const def = getClip(cat.oneShot);
+    cat.oneShotTime += dt;
+    targetClip = cat.oneShot;
+    targetU = clamp(cat.oneShotTime / def.duration, 0, 1);
+    if (cat.oneShot === 'spinAndFall') {
+      const spinT = easeInOutCubic(clamp(targetU / 0.38, 0, 1));
+      cat.yaw = wrapAngle(cat.spinStartYaw + cat.spinTotalDelta * spinT);
+    }
+    if (cat.oneShotTime >= def.duration) cat.oneShot = null;
+  } else if (cat.dragging) {
+    targetClip = 'drag';
+    // Back paws scamper in proportion to drag speed (calm when paused mid-drag, zippy when dragging fast!)
+    const pace = speed > 14 ? clamp(0.6 + speed / 210, 0.7, 2.8) : 0.15;
+    cat.clipTime += dt * pace;
+    targetU = (cat.clipTime / getClip('drag').duration) % 1;
+  } else if (speed > 235) {
+    targetClip = 'run';
+    cat.clipTime += dt * clamp(speed / 300, 0.9, 1.9);
+    targetU = (cat.clipTime / getClip('run').duration) % 1;
+  } else if (speed > 24) {
+    targetClip = 'walk';
+    cat.clipTime += dt * clamp(speed / 150, 0.85, 1.75);
+    targetU = (cat.clipTime / getClip('walk').duration) % 1;
+  } else {
+    cat.idleSeconds += dt;
+    // While turning around in place to face you before sitting, take gentle little turning steps
+    // instead of sliding motionless feet like a statue, and finish the turn cleanly before sitting!
+    if (cat.idleSeconds >= 2.4 && cat.idleSeconds < 3.45 && turnSpeed > 0.45) {
+      cat.idleSeconds = Math.min(cat.idleSeconds, 3.18);
+      targetClip = 'walk';
+      cat.clipTime += dt * 0.85;
+      targetU = (cat.clipTime / getClip('walk').duration) % 1;
+    } else if (cat.idleSeconds < 3.4) {
+      targetClip = 'idle';
+      cat.clipTime += dt;
+      targetU = (cat.clipTime / getClip('idle').duration) % 1;
+    } else if (cat.idleSeconds < 7.2) {
+      targetClip = 'sit';
+      cat.clipTime += dt;
+      targetU = (cat.clipTime / getClip('sit').duration) % 1;
+    } else if (cat.idleSeconds < 9.3) {
+      if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
+      targetClip = 'lieDown';
+      targetU = clamp((cat.idleSeconds - 7.2) / 2.1, 0, 1);
+    } else {
+      if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
+      targetClip = 'sleep';
+      cat.clipTime += dt;
+      targetU = (cat.clipTime / getClip('sleep').duration) % 1;
+    }
+  }
+
+  cat.clip = targetClip;
+  const evaluated = evaluateClip(targetClip, targetU, now * 0.001, cat.sleepCurlDir);
+  if (targetClip === 'spinAndFall') {
+    // cat.yaw already smoothly drives the full turn + alignment to CANONICAL_FALL_YAW!
+    evaluated.bodyYawOffset = 0;
+  }
+  // Subtle primed micro-tell on shake burst #1 (non-intrusive visual feedback!)
+  if (cat.primeTell) {
+    cat.primeTell.timer -= dt;
+    if (cat.primeTell.timer <= 0) {
+      cat.primeTell = null;
+    } else if (!cat.oneShot) {
+      if (cat.primeTell.type === 'dizzy') {
+        evaluated.eyeMood = 'dizzy';
+        evaluated.earFlatten = Math.max(evaluated.earFlatten, 0.55);
+        evaluated.headRoll += Math.sin(now * 0.04) * 0.16;
+      } else if (cat.primeTell.type === 'purr') {
+        evaluated.eyeMood = 'happy';
+        evaluated.eyeOpenL = 0;
+        evaluated.eyeOpenR = 0;
+        evaluated.earTwitchL = 0.5;
+        evaluated.earTwitchR = 0.5;
+      }
+    }
+  }
+
+  const blendRate = targetClip === 'roll' || targetClip === 'leftPaw' || targetClip === 'rightPaw' ? 22 : 13;
+  cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-blendRate * dt));
+  cat.pose.fx.time = now * 0.001;
+
+  renderCat(ctx, cat.pose, skin, {
+    x: cat.x,
+    y: cat.y,
+    scale: renderScale,
+    yaw: cat.yaw,
+    showShadow: true,
+    showFx: true,
+    stickerOutline,
+  });
+
+  // Always draw active Cursor (Red Laser Dot / Cat Paw) ON TOP of the cat so the pointer never goes under it!
+  renderCursorToy(dt, now, true);
+
+  const rx = Math.ceil(105 * renderScale);
+  const ryTop = Math.ceil(125 * renderScale);
+  const ryBot = Math.ceil(46 * renderScale);
+  prevCatRect = {
+    x: Math.floor(cat.x - rx),
+    y: Math.floor(cat.y - ryTop),
+    w: rx * 2,
+    h: ryTop + ryBot,
+  };
+}
+
+startLoop();
+
+/**
+ * Glowing crimson cat-toy laser pointer dot with soft neon halo, subtle shimmer,
+ * fading fast-motion streak, click flare, and exact dirty bounding rect!
+ */
+function drawLaserPointer(ctx, x, y, trail, flare, t, power = 1.0) {
+  const p = clamp(power, 0.12, 1.0);
+  const shimmer = 1 + Math.sin(t * 28) * 0.08 * p + flare * 0.55;
+  const haloR = (6 + 10 * p) * shimmer;
+  let minX = x - haloR - 4;
+  let minY = y - haloR - 4;
+  let maxX = x + haloR + 4;
+  let maxY = y + haloR + 4;
+
+  ctx.save();
+
+  // Faint crimson motion streak when whipping the laser fast!
+  if (trail.length > 1 && p > 0.35) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let i = 1; i < trail.length; i++) {
+      const a = trail[i - 1];
+      const b = trail[i];
+      const alpha = clamp(b.life / 0.14, 0, 1) * 0.45 * p;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = `rgba(255, 24, 48, ${alpha})`;
+      ctx.lineWidth = 4.2 * (b.life / 0.14);
+      ctx.stroke();
+
+      if (a.x - 6 < minX) minX = a.x - 6;
+      if (a.y - 6 < minY) minY = a.y - 6;
+      if (a.x + 6 > maxX) maxX = a.x + 6;
+      if (a.y + 6 > maxY) maxY = a.y + 6;
+    }
+  }
+
+  // Soft outer red laser glow halo (fades gently into a tiny dim dot when cat is about to sleep)
+  const glow = ctx.createRadialGradient(x, y, 0.8, x, y, haloR);
+  glow.addColorStop(0, `rgba(255, 255, 255, ${0.98 * p})`);
+  glow.addColorStop(0.24, `rgba(255, 36, 56, ${0.92 * p})`);
+  glow.addColorStop(0.58, `rgba(255, 16, 40, ${0.34 * p})`);
+  glow.addColorStop(1, 'rgba(255, 0, 24, 0)');
+  ctx.beginPath();
+  ctx.arc(x, y, haloR, 0, Math.PI * 2);
+  ctx.fillStyle = glow;
+  ctx.fill();
+
+  // Intense bright laser pinpoint core (softens to faint resting red dot when dimmed)
+  ctx.beginPath();
+  ctx.arc(x, y, (2.2 + 1.4 * p) * (1 + flare * 0.35), 0, Math.PI * 2);
+  ctx.fillStyle = `rgba(255, 36, 56, ${clamp(0.25 + 0.75 * p, 0, 1)})`;
+  ctx.fill();
+
+  if (p > 0.3) {
+    ctx.beginPath();
+    ctx.arc(x, y, 1.9 * p * (1 + flare * 0.25), 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 255, 255, ${p})`;
+    ctx.fill();
+  }
+
+  ctx.restore();
+
+  return {
+    x: Math.floor(minX),
+    y: Math.floor(minY),
+    w: Math.ceil(maxX - minX),
+    h: Math.ceil(maxY - minY),
+  };
+}
+
+/**
+ * Crisp, high-contrast white cursor dot for when the cat is hidden off-screen:
+ * pure white core + clean dark outline & soft drop shadow so it stands out on both light & dark UIs!
+ */
+function drawHiddenWhitePointer(ctx, x, y, flare = 0) {
+  const r = 5.4 * (1 + flare * 0.24);
+  const haloR = r + 5.5;
+
+  ctx.save();
+
+  // Subtle dark shadow halo for visibility over bright white backgrounds
+  const shadow = ctx.createRadialGradient(x, y, r * 0.6, x, y, haloR);
+  shadow.addColorStop(0, 'rgba(12, 16, 24, 0.42)');
+  shadow.addColorStop(0.55, 'rgba(12, 16, 24, 0.18)');
+  shadow.addColorStop(1, 'rgba(12, 16, 24, 0)');
+  ctx.beginPath();
+  ctx.arc(x, y, haloR, 0, Math.PI * 2);
+  ctx.fillStyle = shadow;
+  ctx.fill();
+
+  // Crisp pure white cursor dot with high-contrast dark rim
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.lineWidth = 1.65;
+  ctx.strokeStyle = 'rgba(15, 20, 28, 0.85)';
+  ctx.stroke();
+
+  ctx.restore();
+
+  const pad = Math.ceil(haloR + 3);
+  return {
+    x: Math.floor(x - pad),
+    y: Math.floor(y - pad),
+    w: pad * 2,
+    h: pad * 2,
+  };
+}
