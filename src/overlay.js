@@ -94,6 +94,7 @@ const cat = {
   sleepAnchor: null,
   idleSeconds: 0,
   roll: createRoll(), // somersault from scrolling
+  rollNext: 0, // notches scrolled during a paw press, rolled once it is done
   dragging: false,
   grip: null, // towing state while dragging (see updateDrag)
   primeTell: null, // { type: 'dizzy' | 'purr', timer: seconds }
@@ -341,6 +342,7 @@ function toggleCatHidden() {
     cat.oneShot = null;
     cat.primeTell = null;
     cat.roll = createRoll();
+    cat.rollNext = 0;
     cat.dragging = false;
     cat.idleSeconds = 0;
     synth.playRollTick();
@@ -679,9 +681,9 @@ async function connectTauriEvents() {
           if (cat.idleSeconds > 4.5 && cursorToy === 'laser') {
             laserFlare = 0.75;
           }
-          if (!cat.dragging) {
-            recordShake(lx, ly, now);
-          }
+          // Petting and shaking only count while it is on its feet
+          if (cat.roll.active) shakeHistory.length = 0;
+          else if (!cat.dragging) recordShake(lx, ly, now);
         }
       }
     }
@@ -730,7 +732,16 @@ async function connectTauriEvents() {
   await listen('pet-scroll', (e) => {
     if (!visible || catHideState !== 'shown') return;
     if (cat.dragging) return; // it has its paws full
-    pushRoll(cat.roll, -(e.payload?.delta || -120) / 120);
+    if (cat.oneShot === 'purrAndTurn' || cat.oneShot === 'meow') {
+      cat.oneShot = null;
+      cat.targetPoseYaw = null;
+    }
+    const notches = -(e.payload?.delta || -120) / 120;
+    if (cat.oneShot) {
+      if (PAW_CLIPS.has(cat.oneShot)) cat.rollNext = clamp(cat.rollNext + notches, -3, 3);
+      return; // finishes its press or fall first
+    }
+    pushRoll(cat.roll, notches);
     cat.idleSeconds = 0;
     cat.sleepAnchor = null;
     const now = performance.now();
@@ -1115,6 +1126,10 @@ function renderFrame(now) {
   let gaitPose = null;
 
   // The somersault lies over whatever the pet would do otherwise, so it tucks in and gets up without a cut
+  if (cat.rollNext && !cat.oneShot) {
+    if (!cat.dragging) pushRoll(cat.roll, cat.rollNext);
+    cat.rollNext = 0;
+  }
   stepRoll(cat.roll, dt, cat.dragging || cat.oneShot !== null, cat.following ? speed / renderScale : 0);
   if (cat.roll.active) cat.idleSeconds = 0;
   if (cat.roll.landed) {
