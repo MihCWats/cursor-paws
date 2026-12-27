@@ -11,6 +11,9 @@ import {
   TAU, COS_P, SIN_P, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic,
 } from './engine/math3d.js';
 import {
+  createHiding, duck, hasDucked, hidingPlace, hidingPose, isDashing, startLeaving, startReturning, stepHiding,
+} from './engine/hiding.js';
+import {
   beginPetting, createPetting, createStrokes, feelStroke, isStroking, pettingPose, purring, stepPetting, strokePetting,
 } from './engine/petting.js';
 import { createRoll, pushRoll, rollPose, stepRoll } from './engine/roll.js';
@@ -101,6 +104,7 @@ const cat = {
   nap: 0, // 0 = up, below 1 = still lying down, then 1 + seconds asleep
   wake: createWake(),
   petting: createPetting(),
+  hiding: createHiding(),
   idleSeconds: 0,
   roll: createRoll(), // somersault from scrolling
   rollNext: 0, // notches scrolled during a paw press, rolled once it is done
@@ -114,7 +118,7 @@ const cat = {
   fadeTime: 0,
   blendUntil: 0, // keeps frames smooth while the body eases into a new clip
   posedClip: 'idle',
-  base: createBasePose(), // what it is doing, before petting, waking up or a somersault is laid over it
+  base: createBasePose(), // what it is doing, before petting, waking up, a somersault or hiding is laid over it
   pose: createBasePose(), // what is drawn
 };
 
@@ -257,8 +261,8 @@ function updateDrag(dt, renderScale, now) {
 
 /**
  * Moves the pet into `evaluated`. Gaits, drags and paw presses crossfade in briefly and are then shown exactly,
- * since continuous smoothing would swallow quick steps and strikes; slower clips ease in. Petting, waking up and
- * somersaults lie over the result and blend by themselves, so whatever changes underneath them never cuts.
+ * since continuous smoothing would swallow quick steps and strikes; slower clips ease in. Petting, waking up,
+ * somersaults and hiding lie over the result and blend by themselves, so whatever changes underneath them never cuts.
  */
 function applyPose(clip, evaluated, dt, now) {
   const isPaw = PAW_CLIPS.has(clip);
@@ -285,6 +289,7 @@ function applyPose(clip, evaluated, dt, now) {
   if (cat.wake.awake < 1) cat.pose = wakePose(cat.pose, cat.wake);
   if (cat.roll.active) cat.pose = rollPose(cat.pose, cat.roll, now * 0.001);
   else if (cat.wake.active) cat.pose = afterWake(cat.pose, cat.wake);
+  if (cat.hiding.active) cat.pose = hidingPose(cat.pose, cat.hiding);
 }
 
 // Dirty bounding rects keep transparent compositing feather-light!
@@ -330,63 +335,86 @@ function notifyTrayCatHidden(isHidden) {
   }
 }
 
-function getHideEdgePoint(refX, refY, pad) {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
-  const cx = clamp(refX, 44, w - 44);
-  const cy = clamp(refY, 44, h - 44);
-  if (hideEdge === 'top') return { x: cx, y: -pad };
-  if (hideEdge === 'left') return { x: -pad, y: cy };
-  if (hideEdge === 'right') return { x: w + pad, y: cy };
-  const candidates = [
-    { d: refX,     x: -pad,    y: cy },
-    { d: w - refX, x: w + pad, y: cy },
-    { d: refY,     x: cx,      y: -pad },
-    { d: h - refY, x: cx,      y: h + pad },
-  ];
-  candidates.sort((a, b) => a.d - b.d);
-  return { x: candidates[0].x, y: candidates[0].y };
+/** The edge it hides behind: the one you chose, or else the nearest. */
+function hideEdgeNear(x, y) {
+  if (hideEdge !== 'off') return hideEdge;
+  const gaps = { left: x, right: window.innerWidth - x, top: y, bottom: window.innerHeight - y };
+  return Object.keys(gaps).reduce((a, b) => (gaps[b] < gaps[a] ? b : a));
 }
 
 function toggleCatHidden() {
   if (catHideState === 'shown' || catHideState === 'scurrying_in') {
-    // Scurry off the configured trigger edge (top by default, matching the double-bump edge!)
-    const pad = Math.ceil(84 * scale);
-    scurryTarget = getHideEdgePoint(cat.x, cat.y, pad);
-    catHideState = 'scurrying_out';
-    scurryElapsed = 0;
-    cat.oneShot = null;
-    cat.primeTell = null;
-    cat.roll = createRoll();
-    cat.rollNext = 0;
-    cat.nap = 0;
-    cat.wake = createWake();
-    cat.petting = createPetting();
-    cat.base = cat.pose;
-    cat.dragging = false;
-    cat.idleSeconds = 0;
-    synth.playRollTick();
+    leaveScreen();
+  } else if (cat.hiding.calledBack) {
+    cat.hiding.calledBack = false; // changed your mind once more
     notifyTrayCatHidden(true);
-  } else {
-    // Summon right back in from that same edge near your cursor!
-    if (catHideState === 'hidden') {
-      const pad = Math.ceil(64 * scale);
-      const spawn = getHideEdgePoint(pointer.x, pointer.y, pad);
-      cat.x = spawn.x;
-      cat.y = spawn.y;
-      cat.vx = 0;
-      cat.vy = 0;
-      cat.yaw = Math.atan2(pointer.y - cat.y, pointer.x - cat.x);
-      cat.base = createBasePose();
-    }
-    catHideState = 'scurrying_in';
-    scurryElapsed = 0;
-    cat.oneShot = null;
-    cat.idleSeconds = 0;
-    if (cursorToy === 'laser') laserFlare = 0.75; // crisp laser power-up flare as cat returns!
-    synth.playVoice(skin.voice, 1.06);
+  } else if (catHideState === 'scurrying_out' && !isOnScreen()) {
+    cat.hiding.calledBack = true; // almost gone: it peeks back in as soon as it is
     notifyTrayCatHidden(false);
+  } else {
+    returnToScreen();
   }
+}
+
+function isOnScreen() {
+  const room = 38 * scale;
+  return cat.hiding.kind !== 'duck' && cat.x > room && cat.x < window.innerWidth - room && cat.y > room && cat.y < window.innerHeight;
+}
+
+function leaveScreen() {
+  const pose = cat.pose;
+  const asleep = cat.nap > 0.55;
+  if (!duck(cat.hiding, { x: cat.x, y: cat.y, yaw: cat.yaw, flip: cat.hiding.edge === 'top' }, pose)) {
+    const edge = hideEdgeNear(cat.x, cat.y);
+    const pad = 84 * scale;
+    scurryTarget = {
+      x: edge === 'left' ? -pad : edge === 'right' ? window.innerWidth + pad : clamp(cat.x, 44, window.innerWidth - 44),
+      y: edge === 'top' ? -pad : edge === 'bottom' ? window.innerHeight + pad : clamp(cat.y, 44, window.innerHeight - 44),
+    };
+    startLeaving(cat.hiding, asleep, smoothstep(80, 420, Math.hypot(cat.vx, cat.vy) / scale));
+  }
+  catHideState = 'scurrying_out';
+  scurryElapsed = 0;
+  cat.oneShot = null;
+  cat.primeTell = null;
+  cat.roll = createRoll();
+  cat.rollNext = 0;
+  cat.nap = 0;
+  cat.wake = createWake();
+  if (asleep) startWake(cat.wake, pose, 'startle', 0.5);
+  cat.petting = createPetting();
+  cat.base = pose;
+  cat.posedClip = null;
+  cat.dragging = false;
+  cat.idleSeconds = 0;
+  notifyTrayCatHidden(true);
+}
+
+function returnToScreen() {
+  if (catHideState === 'hidden') {
+    // Peeks in next to your cursor
+    const edge = hideEdgeNear(pointer.x, pointer.y);
+    const upDown = edge === 'top' || edge === 'bottom';
+    const side = pointer.x > window.innerWidth / 2 ? 1 : -1;
+    startReturning(cat.hiding, edge, upDown ? pointer.x - side * 46 * scale : pointer.y + 30 * scale, side);
+    cat.vx = 0;
+    cat.vy = 0;
+    cat.base = createBasePose();
+    cat.wake = createWake();
+    catHideState = 'scurrying_in';
+  } else {
+    // Called back before it was gone: turns round and comes straight to you
+    cat.base = cat.pose;
+    cat.hiding = createHiding();
+    catHideState = 'shown';
+  }
+  cat.posedClip = null;
+  scurryElapsed = 0;
+  cat.oneShot = null;
+  cat.idleSeconds = 0;
+  if (cursorToy === 'laser') laserFlare = 0.75; // crisp laser power-up flare as cat returns!
+  synth.playVoice(skin.voice, 1.06);
+  notifyTrayCatHidden(false);
 }
 
 function checkEdgeDoubleBump(lx, ly, now) {
@@ -630,6 +658,7 @@ function frameInterval(now) {
     cat.roll.active ||
     cat.wake.active ||
     cat.petting.active ||
+    cat.hiding.active ||
     Math.hypot(cat.vx, cat.vy) > 12 ||
     (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
   if (isActive) return 16;
@@ -687,6 +716,12 @@ async function connectTauriEvents() {
       cat.sleepAnchor = null;
       cat.grip = null; // re-grab at the new position if mid-drag
       prevCatRect = null;
+    } else if (catHideState !== 'hidden') {
+      // On the way out it is gone; on the way in it starts again over here
+      const comesBack = catHideState === 'scurrying_in' || cat.hiding.calledBack;
+      catHideState = 'hidden';
+      cat.hiding = createHiding();
+      if (comesBack) returnToScreen();
     }
   });
 
@@ -838,7 +873,7 @@ async function connectTauriEvents() {
     skin = normalizeSkin(getSkin(e.payload));
     persistCurrentPrefs();
     if (catHideState === 'hidden' || catHideState === 'scurrying_out') {
-      toggleCatHidden();
+      if (!cat.hiding.calledBack) toggleCatHidden();
       return;
     }
     triggerOneShot('meow');
@@ -991,6 +1026,75 @@ function loop(now) {
   }
 }
 
+/** Draws the pet and remembers the area to clear. `flip` hangs it upside down from its feet. */
+function drawPet(renderScale, flip = false) {
+  const options = { x: cat.x, y: cat.y, scale: renderScale, yaw: cat.yaw, showShadow: petShadow && !flip, showFx: true, stickerOutline };
+  if (flip) {
+    ctx.save();
+    ctx.translate(cat.x, cat.y);
+    ctx.rotate(Math.PI);
+    renderCat(ctx, cat.pose, skin, { ...options, x: 0, y: 0 });
+    ctx.restore();
+  } else {
+    renderCat(ctx, cat.pose, skin, options);
+  }
+  const above = Math.ceil(125 * renderScale);
+  const below = Math.ceil(46 * renderScale);
+  const wide = Math.ceil(105 * renderScale);
+  prevCatRect = { x: Math.floor(cat.x - wide), y: Math.floor(cat.y - (flip ? below : above)), w: wide * 2, h: above + below };
+}
+
+/** Crouches and dashes off the screen, or peeks in and hops back onto it. */
+function renderHiding(dt, renderScale, now) {
+  const hiding = cat.hiding;
+  scurryElapsed += dt;
+  stepWake(cat.wake, Math.min(dt, 1 / 60));
+  const farAway = Math.hypot(pointer.x - cat.x, pointer.y - cat.y) / scale;
+  stepHiding(hiding, dt, scurryElapsed > 0.05 ? smoothstep(170, 480, farAway) : 0);
+
+  let flip = false;
+  let gone = false;
+  if (hiding.kind === 'leave') {
+    const dx = scurryTarget.x - cat.x;
+    const dy = scurryTarget.y - cat.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const dashing = isDashing(hiding);
+    const sprint = dashing ? 1350 * clamp(followSpeed || 1.0, 0.85, 1.8) : 0;
+    const pickUp = 1 - Math.exp(-(dashing ? 9 : 16) * dt);
+    cat.vx = lerp(cat.vx, (dx / dist) * sprint, pickUp);
+    cat.vy = lerp(cat.vy, (dy / dist) * sprint, pickUp);
+    cat.x += cat.vx * dt;
+    cat.y += cat.vy * dt;
+    cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-16 * dt));
+    cat.sleepCurlDir = Math.cos(cat.yaw) >= 0 ? 1 : -1;
+    gone = dist < 26 + sprint * dt || scurryElapsed > 3;
+    if (dashing && !hiding.heard) synth.playRollTick(1);
+    hiding.heard = dashing;
+  } else {
+    const place = hidingPlace(hiding, window.innerWidth, window.innerHeight, renderScale);
+    cat.x = place.x;
+    cat.y = place.y;
+    cat.yaw = place.yaw;
+    flip = place.flip;
+    gone = hasDucked(hiding);
+    if (hiding.landed) catHideState = 'shown';
+  }
+  if (gone) {
+    catHideState = 'hidden';
+    cat.hiding = createHiding();
+    if (hiding.calledBack) returnToScreen();
+    renderCursorToy(dt, now, false);
+    return;
+  }
+
+  const runs = Math.hypot(cat.vx, cat.vy) > 24;
+  cat.clip = runs ? 'run' : 'idle';
+  if (runs) applyPose('run', evaluateGait(dt, renderScale, now), dt, now);
+  else applyPose('idle', evaluateClip('idle', 0, now * 0.001, cat.sleepCurlDir), dt, now);
+  drawPet(renderScale, flip);
+  renderCursorToy(dt, now, false); // on top, so the pointer never goes under the pet
+}
+
 function renderFrame(now) {
   const elapsedMs = now - lastRenderTime;
   const isScurrying = catHideState === 'scurrying_out' || catHideState === 'scurrying_in';
@@ -1026,63 +1130,11 @@ function renderFrame(now) {
   // Base visual size bumped +15% (1.265x at Normal 100%, with all size presets scaling proportionally!)
   const renderScale = 1.1 * 1.15 * scale;
 
-  // Handle snappy Scurry Off-Screen / Scurry Back In animation!
   if (isScurrying) {
-    scurryElapsed += dt;
-    const goalX = catHideState === 'scurrying_out' ? scurryTarget.x : pointer.x;
-    const goalY = catHideState === 'scurrying_out' ? scurryTarget.y : pointer.y;
-    const sdx = goalX - cat.x;
-    const sdy = goalY - cat.y;
-    const sdist = Math.hypot(sdx, sdy) || 1;
-    const sprintSpeed = (catHideState === 'scurrying_out' ? 880 : 780) * clamp(followSpeed || 1.0, 0.85, 1.8);
-    cat.vx = (sdx / sdist) * sprintSpeed;
-    cat.vy = (sdy / sdist) * sprintSpeed;
-    cat.x += cat.vx * dt;
-    cat.y += cat.vy * dt;
-    cat.yaw = lerpAngle(cat.yaw, Math.atan2(sdy, sdx), 1 - Math.exp(-22 * dt));
-    cat.sleepCurlDir = Math.cos(cat.yaw) >= 0 ? 1 : -1;
-
-    if (catHideState === 'scurrying_out') {
-      if (sdist < 22 || scurryElapsed > 2.4) {
-        catHideState = 'hidden';
-        prevCatRect = null;
-        renderCursorToy(dt, now, false);
-        return;
-      }
-    } else {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      const inside = cat.x >= 32 && cat.x <= w - 32 && cat.y >= 32 && cat.y <= h - 32;
-      if (inside && (sdist < 110 * scale || scurryElapsed > 0.65)) {
-        catHideState = 'shown';
-      }
-    }
-
-    cat.clip = 'run';
-    applyPose('run', evaluateGait(dt, renderScale, now), dt, now);
-
-    renderCat(ctx, cat.pose, skin, {
-      x: cat.x,
-      y: cat.y,
-      scale: renderScale,
-      yaw: cat.yaw,
-      showShadow: petShadow,
-      showFx: true,
-      stickerOutline,
-    });
-    // Always draw pointer ON TOP of the cat so the cursor can never go under the cat!
-    renderCursorToy(dt, now, false);
-    const rx = Math.ceil(105 * renderScale);
-    const ryTop = Math.ceil(125 * renderScale);
-    const ryBot = Math.ceil(46 * renderScale);
-    prevCatRect = {
-      x: Math.floor(cat.x - rx),
-      y: Math.floor(cat.y - ryTop),
-      w: rx * 2,
-      h: ryTop + ryBot,
-    };
+    renderHiding(dt, renderScale, now);
     return;
   }
+  stepHiding(cat.hiding, dt); // still landing
 
   const goalX = pointer.x;
   const goalY = pointer.y;
@@ -1279,28 +1331,10 @@ function renderFrame(now) {
 
   applyPose(targetClip, evaluated, dt, now);
 
-  renderCat(ctx, cat.pose, skin, {
-    x: cat.x,
-    y: cat.y,
-    scale: renderScale,
-    yaw: cat.yaw,
-    showShadow: petShadow,
-    showFx: true,
-    stickerOutline,
-  });
+  drawPet(renderScale);
 
   // Always draw active Cursor (Red Laser Dot / Cat Paw) ON TOP of the cat so the pointer never goes under it!
   renderCursorToy(dt, now, true);
-
-  const rx = Math.ceil(105 * renderScale);
-  const ryTop = Math.ceil(125 * renderScale);
-  const ryBot = Math.ceil(46 * renderScale);
-  prevCatRect = {
-    x: Math.floor(cat.x - rx),
-    y: Math.floor(cat.y - ryTop),
-    w: rx * 2,
-    h: ryTop + ryBot,
-  };
 }
 
 startLoop();
