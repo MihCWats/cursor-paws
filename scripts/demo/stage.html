@@ -66,7 +66,7 @@ const send = (name, payload) => app[name]({ payload });
 const overlay = document.getElementById('overlay-canvas');
 await import('/src/overlay.js');
 const { getSkin } = await import('/src/engine/skins.js');
-const { cat, setSkin, arm } = window.__demo;
+const { cat, setSkin, armShake } = window.__demo;
 overlay.width = W;
 overlay.height = H;
 const overlayCtx = overlay.getContext('2d');
@@ -270,20 +270,18 @@ function* scroll() {
 }
 
 function* purr() {
-  say('Gentle shake to purr', 'shake', '#f59e0b');
-  arm('purr');
+  say('Stroke it and it purrs', 'shake', '#f59e0b');
   const [x, y] = [mouse.x, mouse.y];
-  yield* during(1.95, (t) => {
-    const wiggle = Math.min(1, t / 0.15) * (1 - ease((t - 1.2) / 0.5));
-    point(x + Math.sin(t * TAU * 4.2) * 13 * wiggle, y + Math.sin(t * TAU * 2.1) * 2 * wiggle);
-    if (cat.oneShot) cat.oneShotTime += 0.3 / FPS;
+  yield* during(2.6, (t) => {
+    const stroke = Math.min(1, t / 0.15) * (1 - ease((t - 1.9) / 0.4));
+    point(x + Math.sin(t * TAU * 2.6) * 24 * stroke, y + Math.sin(t * TAU * 1.3) * 3 * stroke);
     follow();
   });
 }
 
 function* tumble() {
   say('Hard shake to spin & fall', 'shake', '#eab308');
-  arm('fall');
+  armShake();
   const [x, y] = [mouse.x, mouse.y];
   yield* during(2.8, (t) => {
     const size = 30 * ease(t / 0.12) * (1 - ease((t - 0.45) / 0.3));

@@ -1689,12 +1689,13 @@ function renderCatFx(ctx, pose, skel, skin) {
         ctx.stroke();
       }
     }
-    // Floating hearts above head
-    for (let i = 0; i < 2; i++) {
-      const lift = ((t * 0.9 + i * 0.5) % 1) * 14 * s;
-      const hx = skel.headS.x + (i === 0 ? -12 : 12) * s;
-      const hy = skel.headS.y - 17 * s - lift;
-      drawHeart(ctx, hx, hy, 4.2 * s, '#f3c436');
+    // Hearts drift up from its head, more of them the more it purrs
+    for (const [i, [x, size, start]] of [[-12, 4.2, 0], [12, 4.4, 0.5], [-3, 3.4, 0.74], [17, 3.2, 0.2], [-18, 3.6, 0.36]].entries()) {
+      const life = (t * 0.7 + start) % 1;
+      const seen = smoothstep(0, 0.2, life) * smoothstep(1, 0.6, life) * smoothstep(0.17 * i, 0.17 * i + 0.17, pose.fx.purr);
+      if (seen < 0.02) continue;
+      ctx.globalAlpha = seen;
+      drawHeart(ctx, skel.headS.x + (x + Math.sin(life * 5 + i) * 2) * s, skel.headS.y - (15 + life * 20) * s, size * s, '#f3c436');
     }
     ctx.restore();
   }

@@ -30,13 +30,13 @@ BROWSERS = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ]
-# Lets the stage place the pet, swap its coat without a meow, and arm the two-step shake gestures.
+# Lets the stage place the pet, swap its coat without a meow, and arm the two-step shake.
 # Only added to the copy that is served here; the app itself is untouched.
 HANDLE = b"""
 window.__demo = {
   cat, pointer, report,
   setSkin(id) { skin = normalizeSkin(getSkin(id)); },
-  arm(kind) { if (kind === 'purr') purrPrimeAt = performance.now() - 1000; else fallPrimeAt = performance.now() - 1000; },
+  armShake() { fallPrimeAt = performance.now() - 1000; },
 };
 """
 

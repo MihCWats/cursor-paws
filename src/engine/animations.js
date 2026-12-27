@@ -75,7 +75,6 @@ export const CLIPS = [
   { id: 'rightPaw',    name: 'Right paw',     frames: 16, duration: 0.42, loop: false },
   { id: 'bothPaws',    name: 'Both paws',     frames: 20, duration: 0.52, loop: false },
   { id: 'spinAndFall', name: 'Spin and fall', frames: 48, duration: 3.6,  loop: false },
-  { id: 'purrAndTurn', name: 'Purr and turn', frames: 40, duration: 2.6,  loop: false },
   { id: 'meow',        name: 'Meow',          frames: 28, duration: 1.1,  loop: false },
   { id: 'roll',        name: 'Roll',          frames: 24, duration: 0.64, loop: true  },
   { id: 'drag',        name: 'Drag',          frames: 16, duration: 0.6,  loop: true  },
@@ -475,32 +474,6 @@ export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1, opts = 
         p.eyeMood = sub < 0.38 ? 'dizzy' : 'normal';
         p.fx.dizzy = 1 - right;
       }
-      break;
-    }
-
-    case 'purrAndTurn': {
-      // Faces straight toward the viewer (steered to yaw = PI/2), sways/shivers lovingly with happy ^ ^ eyes & golden hearts!
-      const a = u * TAU;
-      const turnIn = smoothstep(0, 0.16, u);
-      const vib = Math.sin(u * TAU * 12) * 0.55 * turnIn;
-      // Subtle happy sway facing viewer (never turns its back to you!)
-      p.bodyYawOffset = Math.sin(a * 2) * 0.14 * turnIn;
-      p.bodyOffset.y = Math.abs(Math.sin(u * TAU * 3)) * 1.0 * turnIn;
-      p.bodyRoll = Math.sin(a * 2) * 0.10 + vib * 0.035;
-      p.headRoll = Math.sin(a * 2) * 0.22 + vib * 0.05;
-      p.headPitch = 0.10 * turnIn;
-      p.eyeMood = 'happy';
-      p.eyeOpenL = 0;
-      p.eyeOpenR = 0;
-      // Cozy gentle kneading paws while purring
-      for (const [k, ph] of [['FL', 0], ['FR', Math.PI]]) {
-        p.legs[k].paw.y = 2.8 + Math.max(0, Math.sin(u * TAU * 3 + ph)) * 2.2 * turnIn;
-      }
-      p.tailBasePitch = 1.02;
-      p.tailCurlPitch = 0.20;
-      p.tailWaveAmp = 0.30;
-      p.tailWavePhase = u * TAU * 3;
-      p.fx.purr = Math.sin(u * Math.PI);
       break;
     }
 

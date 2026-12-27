@@ -246,14 +246,15 @@ export class CatSynth {
   }
 
   /**
-   * Soft velvety feline purr (low-passed warm rumble + gentle 26Hz amplitude modulation).
+   * Soft velvety feline purr (low-passed warm rumble + gentle 26Hz amplitude modulation), louder the happier it is (0 to 1).
    */
-  playPurr() {
+  playPurr(strength = 1) {
     const ctx = this._ensureCtx();
     if (!ctx || this.volume <= 0.01) return;
 
     const now = ctx.currentTime;
     const dur = 0.95;
+    const loud = 0.4 + 0.6 * strength;
 
     const carrier = ctx.createOscillator();
     carrier.type = 'triangle';
@@ -283,8 +284,8 @@ export class CatSynth {
 
     const env = ctx.createGain();
     env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(0.22 * this.volume, now + 0.18);
-    env.gain.linearRampToValueAtTime(0.18 * this.volume, now + 0.65);
+    env.gain.linearRampToValueAtTime(0.22 * this.volume * loud, now + 0.18);
+    env.gain.linearRampToValueAtTime(0.18 * this.volume * loud, now + 0.65);
     env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
 
     carrier.connect(filter);

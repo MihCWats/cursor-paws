@@ -10,6 +10,9 @@ import { drawCharacterPawCursor } from './engine/paw_cursor.js';
 import {
   TAU, COS_P, SIN_P, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic,
 } from './engine/math3d.js';
+import {
+  beginPetting, createPetting, createStrokes, feelStroke, isStroking, pettingPose, purring, stepPetting, strokePetting,
+} from './engine/petting.js';
 import { createRoll, pushRoll, rollPose, stepRoll } from './engine/roll.js';
 import { afterWake, createWake, startWake, stepWake, wakePose } from './engine/wake.js';
 import { CatSynth } from './audio/synth.js';
@@ -19,6 +22,8 @@ const COZY_REST_YAW_R = Math.PI * 0.28;
 const COZY_REST_YAW_L = Math.PI * 0.72;
 const REFRESH_SLACK = 5; // resting frames may come this much early, so each takes one screen refresh instead of two or three
 const WAKE_MOVE_DIST = 64;
+const PETTING_REACH = 105; // it stays for petting this close to the pointer (at size 1)
+const PETTING_PACE = 1100; // faster than this (px/s) isn't stroking any more
 
 const PREFS_KEY = 'cursor-paws-prefs-v1';
 
@@ -95,12 +100,13 @@ const cat = {
   sleepAnchor: null,
   nap: 0, // 0 = up, below 1 = still lying down, then 1 + seconds asleep
   wake: createWake(),
+  petting: createPetting(),
   idleSeconds: 0,
   roll: createRoll(), // somersault from scrolling
   rollNext: 0, // notches scrolled during a paw press, rolled once it is done
   dragging: false,
   grip: null, // towing state while dragging (see updateDrag)
-  primeTell: null, // { type: 'dizzy' | 'purr', timer: seconds }
+  primeTell: null, // { type: 'dizzy', timer: seconds }
   following: false,
   gaitPhase: 0,
   gaitRun: 0, // 0 = walking, 1 = running, in between while changing gait
@@ -108,7 +114,7 @@ const cat = {
   fadeTime: 0,
   blendUntil: 0, // keeps frames smooth while the body eases into a new clip
   posedClip: 'idle',
-  base: createBasePose(), // what it is doing, before waking up or a somersault is laid over it
+  base: createBasePose(), // what it is doing, before petting, waking up or a somersault is laid over it
   pose: createBasePose(), // what is drawn
 };
 
@@ -251,8 +257,8 @@ function updateDrag(dt, renderScale, now) {
 
 /**
  * Moves the pet into `evaluated`. Gaits, drags and paw presses crossfade in briefly and are then shown exactly,
- * since continuous smoothing would swallow quick steps and strikes; slower clips ease in. Waking up and somersaults
- * lie over the result and blend by themselves, so whatever changes underneath them never cuts.
+ * since continuous smoothing would swallow quick steps and strikes; slower clips ease in. Petting, waking up and
+ * somersaults lie over the result and blend by themselves, so whatever changes underneath them never cuts.
  */
 function applyPose(clip, evaluated, dt, now) {
   const isPaw = PAW_CLIPS.has(clip);
@@ -275,7 +281,8 @@ function applyPose(clip, evaluated, dt, now) {
   cat.posedClip = clip;
   cat.base.fx.time = now * 0.001;
 
-  cat.pose = cat.wake.awake < 1 ? wakePose(cat.base, cat.wake) : cat.base;
+  cat.pose = cat.petting.active ? pettingPose(cat.base, cat.petting, cat.yaw) : cat.base;
+  if (cat.wake.awake < 1) cat.pose = wakePose(cat.pose, cat.wake);
   if (cat.roll.active) cat.pose = rollPose(cat.pose, cat.roll, now * 0.001);
   else if (cat.wake.active) cat.pose = afterWake(cat.pose, cat.wake);
 }
@@ -297,9 +304,9 @@ let laserFlare = 0;
 
 const shakeHistory = [];
 let lastFallTrigger = -Infinity;
-let lastPurrTrigger = -Infinity;
 let fallPrimeAt = -Infinity;
-let purrPrimeAt = -Infinity;
+let strokes = createStrokes();
+let lastPurrSound = -Infinity;
 let lastRollSound = 0;
 
 function persistCurrentPrefs() {
@@ -354,6 +361,7 @@ function toggleCatHidden() {
     cat.rollNext = 0;
     cat.nap = 0;
     cat.wake = createWake();
+    cat.petting = createPetting();
     cat.base = cat.pose;
     cat.dragging = false;
     cat.idleSeconds = 0;
@@ -448,12 +456,10 @@ function triggerOneShot(clipId) {
   cat.posedClip = null; // crossfade from wherever the body is now, even when re-triggering the same clip
   cat.idleSeconds = 0;
   // Lock theatrical poses to guaranteed camera-friendly hero angles:
-  // - Purr / Meow: smoothly face directly toward the user!
+  // - Meow: smoothly face the user!
   // - Spin & Fall: smoothly spin 1 full turn + forward delta directly into CANONICAL_FALL_YAW
   //   in one continuous transition before tipping over belly-up with both spiral eyes facing you!
-  if (clipId === 'purrAndTurn') {
-    cat.targetPoseYaw = Math.PI * 0.5;
-  } else if (clipId === 'spinAndFall') {
+  if (clipId === 'spinAndFall') {
     cat.targetPoseYaw = CANONICAL_FALL_YAW;
     cat.spinStartYaw = wrapAngle(cat.yaw);
     let extra = wrapAngle(CANONICAL_FALL_YAW - cat.spinStartYaw);
@@ -503,7 +509,6 @@ function recordShake(x, y, now) {
   const fallTurnReq = 8.2;
   const fallSpeedReq = 0.68;
   const fallDistReq = 0.24;
-  const purrTurnReq = 5.2;
 
   // Hard shake / fast circles -> 2-in-5s Prime + Trigger (with 20s cooldown)
   if (accumTurn >= fallTurnReq && burstSpeedNorm >= fallSpeedReq && distNorm >= fallDistReq) {
@@ -526,26 +531,22 @@ function recordShake(x, y, now) {
     }
     return;
   }
+}
 
-  // Gentle slow petting wiggle -> 2-in-5s Prime + Trigger (with 20s cooldown)
-  if (now - lastPurrTrigger < 20000 || now - lastFallTrigger < 4000) return;
-  if (accumTurn >= purrTurnReq && distNorm >= 0.08 && burstSpeedNorm >= 0.08 && burstSpeedNorm < Math.min(0.5, fallSpeedReq * 0.72) && burstMs >= 320) {
-    const sincePrime = now - purrPrimeAt;
-    if (sincePrime >= 380 && sincePrime <= 5000) {
-      // Burst #2 within 5s -> fire full Purr & Turn!
-      purrPrimeAt = -Infinity;
-      lastPurrTrigger = now;
-      shakeHistory.length = 0;
-      cat.primeTell = null;
-      triggerOneShot('purrAndTurn');
-      synth.playPurr();
-    } else if (sincePrime > 5000) {
-      // Burst #1 -> arm 5s window + cute happy squint & ear-perk micro-tell!
-      purrPrimeAt = now;
-      shakeHistory.length = 0;
-      cat.primeTell = { type: 'purr', timer: 0.5 };
-    }
+/** Gentle strokes back and forth next to the pet are petting. */
+function recordStroke(x, y, now) {
+  const busy = catHideState !== 'shown' || cat.nap > 0 || cat.roll.active || cat.dragging || cat.oneShot || now - lastFallTrigger < 4000;
+  if (busy || report.pace > PETTING_PACE || Math.hypot(x - cat.x, y - cat.y) > PETTING_REACH * scale) {
+    strokes = createStrokes();
+    return;
   }
+  const middle = feelStroke(strokes, x / scale, y / scale, now);
+  if (middle && !isGettingUp()) beginPetting(cat.petting, middle.x * scale < cat.x ? -1 : 1);
+  if (isStroking(strokes, now)) strokePetting(cat.petting, Math.hypot(x - pointer.x, y - pointer.y) / scale);
+}
+
+function isGettingUp() {
+  return cat.wake.active && cat.wake.awake < 0.35;
 }
 
 function startLoop() {
@@ -604,6 +605,8 @@ function wakeUp() {
 }
 
 function followRadius() {
+  // Long strokes don't lure it away. Once you stop stroking it follows as usual
+  if (cat.petting.show > 0.2 && !cat.petting.over && cat.petting.since < 0.6) return PETTING_REACH * scale;
   return (42 + (cat.following ? 0 : 7)) * scale;
 }
 
@@ -626,6 +629,7 @@ function frameInterval(now) {
     cat.clip === 'lieDown' ||
     cat.roll.active ||
     cat.wake.active ||
+    cat.petting.active ||
     Math.hypot(cat.vx, cat.vy) > 12 ||
     (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
   if (isActive) return 16;
@@ -695,6 +699,7 @@ async function connectTauriEvents() {
     const now = performance.now();
     checkEdgeDoubleBump(lx, ly, now);
     lastPointerMoveAt = now;
+    recordStroke(lx, ly, now); // the slowest strokes too
     if (Math.hypot(lx - pointer.x, ly - pointer.y) > 3) {
       if (catHideState === 'shown') {
         const resting = cat.clip === 'sleep' || cat.clip === 'lieDown';
@@ -764,7 +769,7 @@ async function connectTauriEvents() {
   await listen('pet-scroll', (e) => {
     if (!visible || catHideState !== 'shown') return;
     if (cat.dragging) return; // it has its paws full
-    if (cat.oneShot === 'purrAndTurn' || cat.oneShot === 'meow') {
+    if (cat.oneShot === 'meow') {
       cat.oneShot = null;
       cat.targetPoseYaw = null;
     }
@@ -1103,9 +1108,21 @@ function renderFrame(now) {
     }
     stepWake(cat.wake, dt, called ? 1 : 0.85 * smoothstep(100, 320, dist / scale));
   }
-  const gettingUp = cat.wake.active && cat.wake.awake < 0.35;
+  const gettingUp = isGettingUp();
 
-  const canMove = !isRestingAsleep() && !gettingUp && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
+  const petting = cat.petting.active && !cat.petting.over && dist < (cat.petting.since < 0.6 ? PETTING_REACH : 49) * scale && !cat.dragging && !cat.oneShot && !cat.roll.active && !gettingUp;
+  if (cat.petting.active) {
+    const headX = cat.x + Math.cos(cat.yaw) * 12 * renderScale;
+    const headY = cat.y - (27 * COS_P - Math.sin(cat.yaw) * 12 * SIN_P) * renderScale;
+    stepPetting(cat.petting, dt, { x: (pointer.x - headX) / renderScale, y: (headY - pointer.y) / renderScale }, petting);
+    cat.idleSeconds = 0;
+    if (purring(cat.petting) > 0.12 && now - lastPurrSound > 800) {
+      synth.playPurr(purring(cat.petting));
+      lastPurrSound = now;
+    }
+  }
+
+  const canMove = !isRestingAsleep() && !gettingUp && cat.oneShot !== 'spinAndFall';
   const isPressing = !cat.dragging && PAW_CLIPS.has(cat.oneShot);
   cat.following = canMove && !cat.dragging && dist > followRadius();
   let speed = 0;
@@ -1143,13 +1160,18 @@ function renderFrame(now) {
   }
 
   // Smoothly align facing yaw to guaranteed camera-friendly hero angles:
-  // 1) During Purr / Meow -> locked hero yaw (Spin & Fall drives its own seamless full-turn spin below!)
+  // 1) During petting / Meow -> locked hero yaw (Spin & Fall drives its own seamless full-turn spin below!)
   // 2) Before Sitting / Lying Down / Sleeping -> turn ONCE to the matching 3/4 front angle
   //    (+0.28*PI right or +0.72*PI left) so Sit melts directly into front-facing Sleep with ZERO second turn!
   const prevYaw = cat.yaw;
   if (isPressing) {
     // Turn to the pointer during the wind-up so the pounce leans right into it
-    if (dist > 10 * scale) cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-20 * dt));
+    // Straight from petting, with the pointer at its head, it presses to the side instead of turning its back on you
+    const aimY = cat.petting.active && dy < 0 ? 0 : dy;
+    if (dist > 10 * scale) cat.yaw = lerpAngle(cat.yaw, Math.atan2(aimY, dx), 1 - Math.exp(-20 * dt));
+  } else if (petting) {
+    // Stays where it is and turns to you, a little towards the pointer
+    cat.yaw = lerpAngle(cat.yaw, Math.PI * 0.5 - cat.petting.side * 0.35, 1 - Math.exp(-6 * cat.petting.show * dt));
   } else if (gettingUp && cat.wake.kind === 'startle' && !cat.dragging) {
     // Whips round to whatever woke it, in the air
     if (dist > 10 * scale) cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-16 * dt));
@@ -1251,12 +1273,6 @@ function renderFrame(now) {
         evaluated.eyeMood = 'dizzy';
         evaluated.earFlatten = Math.max(evaluated.earFlatten, 0.55);
         evaluated.headRoll += Math.sin(now * 0.04) * 0.16;
-      } else if (cat.primeTell.type === 'purr') {
-        evaluated.eyeMood = 'happy';
-        evaluated.eyeOpenL = 0;
-        evaluated.eyeOpenR = 0;
-        evaluated.earTwitchL = 0.5;
-        evaluated.earTwitchR = 0.5;
       }
     }
   }
