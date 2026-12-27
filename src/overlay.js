@@ -193,13 +193,13 @@ function updateDrag(dt, renderScale, now) {
   const fix = off > 0.01 ? Math.min(off * track, 1250 * dt) / off : 0;
   g.x += g.vx * dt + offX * fix;
   g.y += g.vy * dt + offY * fix;
+  g.chasing = off > (g.chasing ? 20 : 44) * scale; // too far to hold on: run to catch up first
   // When the pointer stops dead, stop with it rather than coasting past
-  const past = pull > 1 ? ((g.x - px) * g.vx + (g.y - py) * g.vy) / pull - 5 * scale : 0;
+  const past = !g.chasing && pull > 1 ? ((g.x - px) * g.vx + (g.y - py) * g.vy) / pull - 5 * scale : 0;
   if (past > 0) {
     g.x -= (g.vx / pull) * past;
     g.y -= (g.vy / pull) * past;
   }
-  g.chasing = off > (g.chasing ? 20 : 44) * scale; // too far to hold on: run to catch up first
 
   const keep = Math.exp(-Math.hypot(mx, my) / memory);
   g.pathX = g.pathX * keep + mx;
