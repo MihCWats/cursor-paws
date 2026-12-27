@@ -20,7 +20,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
   - **Portable (`cursor-paws-portable-windows-x64.exe`, ~3.3 MB):** No installer required—download and double-click to run! Uses Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
   - **Installer (`.msi` / `-setup.exe`):** Standard Windows installer (also installs WebView2 automatically if missing).
 - **macOS:**
-  - **Disk Image (`.dmg`):** Drag `Cursor Paws.app` into Applications and launch. Uses Apple's built-in WKWebView with zero external dependencies.
+  - **Disk Image (`.dmg`, Apple Silicon only):** Drag `Cursor Paws.app` into Applications and launch. Uses Apple's built-in WKWebView with zero external dependencies.
 
 ---
 
