@@ -20,6 +20,7 @@ static CAT_HIDDEN: AtomicBool = AtomicBool::new(false);
 static SOUND_ENABLED: AtomicBool = AtomicBool::new(false);
 static STICKER_OUTLINE: AtomicBool = AtomicBool::new(false);
 static PET_SHADOW: AtomicBool = AtomicBool::new(false);
+static SHOW_IN_CAPTURES: AtomicBool = AtomicBool::new(false);
 static HIDE_OS_CURSOR_WANTED: AtomicBool = AtomicBool::new(false);
 
 const HIDE_EDGES: &[(&str, &str)] = &[
@@ -77,6 +78,7 @@ struct TrayChecks {
     sound: CheckMenuItem<tauri::Wry>,
     outline: CheckMenuItem<tauri::Wry>,
     shadow: CheckMenuItem<tauri::Wry>,
+    captures: CheckMenuItem<tauri::Wry>,
     autostart: CheckMenuItem<tauri::Wry>,
     edges: Vec<(String, CheckMenuItem<tauri::Wry>)>,
     toys: Vec<(String, CheckMenuItem<tauri::Wry>)>,
@@ -97,6 +99,9 @@ impl TrayChecks {
     }
     fn set_shadow(&self, enabled: bool) {
         let _ = self.shadow.set_checked(enabled);
+    }
+    fn set_captures(&self, enabled: bool) {
+        let _ = self.captures.set_checked(enabled);
     }
     fn set_outline(&self, enabled: bool) {
         let _ = self.outline.set_checked(enabled);
@@ -129,6 +134,42 @@ impl TrayChecks {
             let _ = item.set_checked((*v - val).abs() <= 0.06);
         }
     }
+}
+
+/// Leaves the pet and its pointer out of screenshots, recordings and shared screens, unless asked to show them.
+fn show_in_captures(app: &AppHandle, show: bool) {
+    SHOW_IN_CAPTURES.store(show, Ordering::Relaxed);
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_content_protected(!show && can_leave_out_of_captures());
+    }
+}
+
+/// Before Windows 10 2004 (build 19041) a window that is left out turns black instead, and ours covers the whole screen.
+#[cfg(windows)]
+fn can_leave_out_of_captures() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), wide("CurrentBuildNumber"));
+    let mut build = [0u16; 16];
+    let mut size = std::mem::size_of_val(&build) as u32;
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            build.as_mut_ptr() as _,
+            &mut size,
+        )
+    };
+    let text = String::from_utf16_lossy(&build);
+    found == 0 && text.trim_end_matches('\0').parse::<u32>().is_ok_and(|build| build >= 19041)
+}
+
+#[cfg(not(windows))]
+fn can_leave_out_of_captures() -> bool {
+    true
 }
 
 fn toggle_pet(app: &AppHandle, checks: &TrayChecks) {
@@ -377,6 +418,7 @@ fn main() {
             let handle = app.handle().clone();
 
             configure_overlay_window(&handle);
+            show_in_captures(&handle, false); // until the saved choice arrives
             mouse_hook::start_mouse_hook(handle.clone());
 
             // Build System Tray / macOS Menu Bar menu with standardized native checkmarks for all active options!
@@ -385,6 +427,14 @@ fn main() {
             let item_sound = CheckMenuItem::with_id(app, "sound", "Sound Effects", true, false, None::<&str>)?;
             let item_outline = CheckMenuItem::with_id(app, "outline", "White Outline", true, false, None::<&str>)?;
             let item_shadow = CheckMenuItem::with_id(app, "shadow", "Pet Shadow", true, false, None::<&str>)?;
+            let item_captures = CheckMenuItem::with_id(
+                app,
+                "captures",
+                "Show in Screenshots and Screen Sharing",
+                true,
+                false,
+                None::<&str>,
+            )?;
             let item_autostart = CheckMenuItem::with_id(
                 app,
                 "autostart",
@@ -443,6 +493,7 @@ fn main() {
                 sound: item_sound.clone(),
                 outline: item_outline.clone(),
                 shadow: item_shadow.clone(),
+                captures: item_captures.clone(),
                 autostart: item_autostart.clone(),
                 edges: edge_items,
                 toys: toy_items,
@@ -453,6 +504,7 @@ fn main() {
 
             // Sync ALL restored preferences from overlay immediately on launch so every tray checkmark is accurate!
             let checks_init = checks.clone();
+            let captures_handle = handle.clone();
             app.listen("overlay-init-prefs", move |event| {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(event.payload()) {
                     if let Some(toy) = val.get("cursorToy").and_then(|v| v.as_str()) {
@@ -467,6 +519,10 @@ fn main() {
                     if let Some(sh) = val.get("shadow").and_then(|v| v.as_bool()) {
                         PET_SHADOW.store(sh, Ordering::Relaxed);
                         checks_init.set_shadow(sh);
+                    }
+                    if let Some(show) = val.get("captures").and_then(|v| v.as_bool()) {
+                        show_in_captures(&captures_handle, show);
+                        checks_init.set_captures(show);
                     }
                     if let Some(out) = val.get("outline").and_then(|v| v.as_bool()) {
                         STICKER_OUTLINE.store(out, Ordering::Relaxed);
@@ -521,6 +577,7 @@ fn main() {
                     &toy_submenu,
                     &item_outline,
                     &item_shadow,
+                    &item_captures,
                     &PredefinedMenuItem::separator(app)?,
                     &char_submenu,
                     &size_submenu,
@@ -561,7 +618,12 @@ fn main() {
             PET_SHADOW.store(next, Ordering::Relaxed);
             checks_menu.set_shadow(next);
             let _ = app.emit("tray-toggle-shadow", next);
-        } else if id == "outline" {
+        } else if id == "captures" {
+                        let next = !SHOW_IN_CAPTURES.load(Ordering::Relaxed);
+                        show_in_captures(app, next);
+                        checks_menu.set_captures(next);
+                        let _ = app.emit("tray-toggle-captures", next);
+                    } else if id == "outline" {
                         let next = !STICKER_OUTLINE.load(Ordering::Relaxed);
                         STICKER_OUTLINE.store(next, Ordering::Relaxed);
                         checks_menu.set_outline(next);

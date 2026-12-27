@@ -59,6 +59,7 @@ let skin = normalizeSkin(getSkin(saved?.skinId || saved?.skin?.id));
 let scale = typeof saved?.scale === 'number' ? saved.scale : 1.45;
 let stickerOutline = typeof saved?.outline === 'boolean' ? saved.outline : false;
 let petShadow = typeof saved?.shadow === 'boolean' ? saved.shadow : false;
+let inCaptures = saved?.captures === true; // seen in screenshots, recordings and shared screens
 let cursorToy = saved?.cursorToy ? (saved.cursorToy === 'yarn' ? 'paw' : saved.cursorToy) : 'laser';
 let hideEdge = typeof saved?.hideEdge === 'string' ? saved.hideEdge : 'top';
 let followSpeed = typeof saved?.followSpeed === 'number' ? saved.followSpeed : 1.0;
@@ -316,6 +317,7 @@ function persistCurrentPrefs() {
     volume: synth.volume,
     outline: stickerOutline,
     shadow: petShadow,
+    captures: inCaptures,
     cursorToy,
     hideEdge,
     followSpeed,
@@ -689,7 +691,7 @@ async function connectTauriEvents() {
       sound: synth.enabled,
       outline: stickerOutline,
       shadow: petShadow,
-    shadow: petShadow,
+      captures: inCaptures,
     }).catch(() => {});
   }
 
@@ -896,6 +898,11 @@ async function connectTauriEvents() {
 
   await listen('tray-toggle-shadow', (e) => {
     petShadow = Boolean(e.payload);
+    persistCurrentPrefs();
+  });
+
+  await listen('tray-toggle-captures', (e) => {
+    inCaptures = Boolean(e.payload);
     persistCurrentPrefs();
   });
 
