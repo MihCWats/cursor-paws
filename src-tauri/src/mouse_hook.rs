@@ -59,6 +59,7 @@ pub fn start_mouse_hook(app: AppHandle) {
         DeleteObject, GetBitmapBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint, BITMAP, MONITORINFO,
         MONITOR_DEFAULTTONEAREST,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
         DESKTOP_READOBJECTS, HDESK, UOI_NAME,
@@ -149,6 +150,22 @@ pub fn start_mouse_hook(app: AppHandle) {
             }
         }
         false
+    }
+
+    type GetWindowBandFn = unsafe extern "system" fn(HWND, *mut u32) -> i32;
+
+    /// Windows sorts windows into layers ("bands"), and one in a higher layer covers ours however often we raise it.
+    /// Ordinary windows, always-on-top ones included, are in layer 1. Taskbar previews, Task View and the like are above.
+    /// `GetWindowBand` is not documented, so it is looked up while running and nothing breaks if it ever goes away.
+    unsafe fn is_in_higher_layer(hwnd: HWND) -> bool {
+        static LOOKUP: OnceLock<Option<GetWindowBandFn>> = OnceLock::new();
+        let lookup = LOOKUP.get_or_init(|| {
+            let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+            let address = GetProcAddress(GetModuleHandleW(user32.as_ptr()), c"GetWindowBand".as_ptr() as *const u8);
+            address.map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, GetWindowBandFn>(f))
+        });
+        let mut band = 0;
+        matches!(lookup, Some(get_band) if get_band(hwnd, &mut band) != 0 && band > 1)
     }
 
     /// Walks UP the Win32 Z-order from our `overlay_hwnd` (`GW_HWNDPREV`) to detect if ANY
@@ -481,7 +498,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                             let hit = WindowFromPoint(cur_pt);
                             if !hit.is_null() {
                                 let root = GetAncestor(hit, GA_ROOT);
-                                if is_protected_system_overlay_hwnd(root, self_pid) {
+                                if is_in_higher_layer(root) || is_protected_system_overlay_hwnd(root, self_pid) {
                                     need_real_cursor = true;
                                 }
                             }
