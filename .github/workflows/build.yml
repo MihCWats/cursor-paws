@@ -12,7 +12,15 @@ permissions:
   contents: write
 
 jobs:
+  # A release reaches GitHub twice, as a commit on main and as its version tag. Only the tag builds it.
+  release-commit:
+    if: "github.ref_type != 'tag' && startsWith(github.event.head_commit.message, 'chore: release')"
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "The version tag builds this commit."
+
   build:
+    if: "github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'chore: release')"
     strategy:
       fail-fast: false
       matrix:
