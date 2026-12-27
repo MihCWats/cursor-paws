@@ -1,7 +1,8 @@
 // Zero-lag cross-platform global OS monitor:
-// - Windows: adaptive 50Hz->25Hz GetCursorPos + GetAsyncKeyState (clicks, hold-and-drag),
-//   Snipping Tool cursor safety, HWND_TOPMOST re-assertion, and a lock-free AtomicI32 WH_MOUSE_LL wheel counter (<5ns).
-// - macOS: 50Hz CoreGraphics CGEventGetLocation + CGEventSourceButtonState (zero Accessibility prompts!).
+// - Windows: GetCursorPos + GetAsyncKeyState (clicks, hold-and-drag) every 7 ms while the mouse is in use and
+//   25 times a second at rest, woken by the first movement through a lock-free WH_MOUSE_LL hook that also counts the wheel.
+//   Plus the shape Windows would show, Snipping Tool cursor safety and HWND_TOPMOST re-assertion.
+// - macOS: CoreGraphics CGEventGetLocation + CGEventSourceButtonState at a similar pace (zero Accessibility prompts!).
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -10,6 +11,8 @@ use tauri::{AppHandle, Emitter};
 pub struct PointerPayload {
     pub x: f64,
     pub y: f64,
+    /// When it was here, in ms since the start. Events arrive unevenly, this doesn't.
+    pub t: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -24,13 +27,16 @@ pub struct ScrollPayload {
 
 #[cfg(windows)]
 pub fn start_mouse_hook(app: AppHandle) {
-    use std::sync::atomic::{AtomicI32, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::OnceLock;
+    use std::thread::Thread;
+    use std::time::{Duration, Instant};
     use tauri::{Manager, PhysicalPosition, PhysicalSize};
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        DeleteObject, GetBitmapBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint, BITMAP, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
@@ -44,11 +50,12 @@ pub fn start_mouse_hook(app: AppHandle) {
         GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetCursorPos,
-        GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
-        SetWindowsHookExW, TranslateMessage, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV,
-        HHOOK, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
+        CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetCursorInfo, GetCursorPos,
+        GetForegroundWindow, GetIconInfo, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
+        SetWindowPos, SetWindowsHookExW, TranslateMessage, WindowFromPoint, CURSORINFO, CURSOR_SHOWING,
+        GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV,
+        HCURSOR, HHOOK, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEWHEEL, WS_EX_LAYERED,
         WS_EX_TRANSPARENT,
     };
@@ -183,10 +190,71 @@ pub fn start_mouse_hook(app: AppHandle) {
         false
     }
 
-    static SCROLL_ACCUM: AtomicI32 = AtomicI32::new(0);
+    /// Our own pointer is drawn where Windows would show one of these. We make them see-through (see os_cursor.rs).
+    const SHAPES: &[(usize, &str)] = &[
+        (32512, "arrow"),
+        (32513, "text"),
+        (32649, "link"),
+        (32644, "ew"),
+        (32645, "ns"),
+        (32642, "nwse"),
+        (32643, "nesw"),
+        (32646, "move"),
+        (32648, "no"),
+        (32514, "busy"),
+        (32650, "busy"),
+        (32516, "arrow"),
+    ];
 
-    // Ultra-tiny lock-free hook ONLY for scroll wheel: zero IPC, zero allocations, <5ns execution.
-    unsafe extern "system" fn wheel_hook_proc(
+    /// Whether a pointer that isn't one of the above has anything to see. When in doubt it hasn't, so ours stays.
+    unsafe fn has_picture(cursor: HCURSOR) -> bool {
+        let mut info: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(cursor, &mut info) == 0 {
+            return false;
+        }
+        let mut visible = !info.hbmColor.is_null();
+        if visible {
+            DeleteObject(info.hbmColor);
+        } else {
+            // Black and white: the upper half masks (1 = see-through), the lower half inverts (0 = nothing)
+            let mut bitmap: BITMAP = std::mem::zeroed();
+            let size = std::mem::size_of::<BITMAP>() as i32;
+            if GetObjectW(info.hbmMask, size, &mut bitmap as *mut BITMAP as _) != 0 {
+                let mut bits = vec![0u8; (bitmap.bmWidthBytes * bitmap.bmHeight).max(0) as usize];
+                let read = GetBitmapBits(info.hbmMask, bits.len() as i32, bits.as_mut_ptr() as _).max(0) as usize;
+                let (mask, invert) = bits[..read].split_at(read / 2);
+                visible = mask.iter().any(|b| *b != 0xFF) || invert.iter().any(|b| *b != 0);
+            }
+        }
+        DeleteObject(info.hbmMask);
+        visible
+    }
+
+    /// What Windows would show right now: one of `SHAPES`, "own" when the app brings its own pointer (that one is still
+    /// visible, so ours isn't needed), or "none" when the app hides it, like a video player does.
+    unsafe fn pointer_shape(last: &mut (HCURSOR, &'static str)) -> &'static str {
+        let mut info: CURSORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut info) == 0 {
+            return "arrow";
+        }
+        if info.flags & CURSOR_SHOWING == 0 || info.hCursor.is_null() {
+            return "none";
+        }
+        if info.hCursor != last.0 {
+            let standard = |id: usize| LoadCursorW(std::ptr::null_mut(), id as *const u16);
+            let name = SHAPES.iter().find(|(id, _)| standard(*id) == info.hCursor).map(|(_, name)| *name);
+            *last = (info.hCursor, name.unwrap_or_else(|| if has_picture(info.hCursor) { "own" } else { "arrow" }));
+        }
+        last.1
+    }
+
+    static SCROLL_ACCUM: AtomicI32 = AtomicI32::new(0);
+    static POLLER: OnceLock<Thread> = OnceLock::new();
+    static NAPPING: AtomicBool = AtomicBool::new(false);
+
+    // Ultra-tiny lock-free hook: counts the wheel and wakes the thread below. Zero IPC, zero allocations.
+    unsafe extern "system" fn mouse_hook_proc(
         code: i32,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -196,11 +264,16 @@ pub fn start_mouse_hook(app: AppHandle) {
             let delta = ((info.mouseData >> 16) as i16) as i32;
             SCROLL_ACCUM.fetch_add(delta, Ordering::Relaxed);
         }
+        if NAPPING.swap(false, Ordering::Relaxed) {
+            if let Some(poller) = POLLER.get() {
+                poller.unpark();
+            }
+        }
         CallNextHookEx(std::ptr::null_mut() as HHOOK, code, wparam, lparam)
     }
 
     std::thread::spawn(move || unsafe {
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook_proc), std::ptr::null_mut(), 0);
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), std::ptr::null_mut(), 0);
         if hook.is_null() {
             return;
         }
@@ -223,8 +296,13 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut down_y = 0;
         let mut is_dragging = false;
 
-        let mut idle_ticks: u32 = 0;
-        let mut sys_check_tick: u32 = 0;
+        let _ = POLLER.set(std::thread::current());
+        let start = Instant::now();
+        let mut last_activity = Instant::now();
+        let mut last_check = Instant::now();
+        let mut last_raise = Instant::now();
+        let mut last_cursor: (HCURSOR, &'static str) = (std::ptr::null_mut(), "arrow");
+        let mut shape = "arrow";
         // Looked up once: asking for it takes a round trip through the main thread, and it never changes
         let mut overlay_hwnd: Option<HWND> = None;
 
@@ -246,6 +324,7 @@ pub fn start_mouse_hook(app: AppHandle) {
             let mut had_activity = false;
             unsafe {
                 let mut pt = POINT { x: 0, y: 0 };
+                let t = start.elapsed().as_secs_f64() * 1000.0;
                 if GetCursorPos(&mut pt) != 0 && (pt.x != prev_x || pt.y != prev_y) {
                     prev_x = pt.x;
                     prev_y = pt.y;
@@ -276,6 +355,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                                         PointerPayload {
                                             x: (pt.x - cur_mon.0) as f64,
                                             y: (pt.y - cur_mon.1) as f64,
+                                            t,
                                         },
                                     );
                                 }
@@ -289,6 +369,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                         PointerPayload {
                             x: (pt.x - cur_mon.0) as f64,
                             y: (pt.y - cur_mon.1) as f64,
+                            t,
                         },
                     );
                 }
@@ -320,14 +401,25 @@ pub fn start_mouse_hook(app: AppHandle) {
                     had_activity = true;
                     let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "middle" });
                 }
+                if (l, r, m) != (prev_l, prev_r, prev_m) {
+                    had_activity = true;
+                    let _ = app.emit_to("overlay", "pet-held", l || r || m);
+                }
                 prev_l = l;
                 prev_r = r;
                 prev_m = m;
 
+                let next_shape = pointer_shape(&mut last_cursor);
+                if next_shape != shape {
+                    shape = next_shape;
+                    let _ = app.emit_to("overlay", "pet-shape", shape);
+                }
+
                 // Re-assert overlay at top of HWND_TOPMOST every ~120ms, and check every ~40ms whether
                 // a higher-Z-band Windows shell/elevated overlay (OpenWith, Start Menu, Snipping Tool,
                 // Task Manager, tray flyout, etc.) is sitting on top of our overlay under the cursor!
-                sys_check_tick = sys_check_tick.wrapping_add(1);
+                // Half as often while the mouse rests.
+                let resting = if last_activity.elapsed() > Duration::from_millis(1500) { 2 } else { 1 };
                 if overlay_hwnd.is_none() {
                     overlay_hwnd = app
                         .get_webview_window("overlay")
@@ -335,7 +427,8 @@ pub fn start_mouse_hook(app: AppHandle) {
                         .map(|h| h.0 as HWND);
                 }
 
-                if sys_check_tick % 6 == 0 {
+                if last_raise.elapsed() >= Duration::from_millis(118 * resting) {
+                    last_raise = Instant::now();
                     if let Some(ov_hwnd) = overlay_hwnd {
                         SetWindowPos(
                             ov_hwnd,
@@ -349,7 +442,8 @@ pub fn start_mouse_hook(app: AppHandle) {
                     }
                 }
 
-                if sys_check_tick % 2 == 0 {
+                if last_check.elapsed() >= Duration::from_millis(38 * resting) {
+                    last_check = Instant::now();
                     let self_pid = std::process::id();
                     let cur_pt = POINT { x: prev_x, y: prev_y };
                     let mut need_real_cursor = !is_our_desktop_shown();
@@ -411,13 +505,19 @@ pub fn start_mouse_hook(app: AppHandle) {
             }
 
             if had_activity {
-                idle_ticks = 0;
-            } else {
-                idle_ticks = idle_ticks.saturating_add(1);
+                last_activity = Instant::now();
             }
-
-            let sleep_ms = if idle_ticks > 75 { 40 } else { 20 };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
+            let quiet = last_activity.elapsed();
+            if quiet < Duration::from_millis(120) {
+                std::thread::sleep(Duration::from_millis(7)); // at least one new position for every frame at 120 Hz
+            } else {
+                // The hook ends the nap with the first movement or click. The rest is for windows it can't see (admin apps)
+                NAPPING.store(true, Ordering::Relaxed);
+                std::thread::park_timeout(Duration::from_millis(if quiet > Duration::from_millis(1500) { 40 } else { 20 }));
+                if !NAPPING.swap(false, Ordering::Relaxed) {
+                    last_activity = Instant::now();
+                }
+            }
         }
     });
 }
@@ -425,7 +525,7 @@ pub fn start_mouse_hook(app: AppHandle) {
 #[cfg(target_os = "macos")]
 pub fn start_mouse_hook(app: AppHandle) {
     use std::ffi::c_void;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tauri::{Manager, PhysicalPosition, PhysicalSize};
 
     #[repr(C)]
@@ -455,6 +555,8 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut down_y = 0.0_f64;
         let mut is_dragging = false;
         let mut cur_mon = (0.0_f64, 0.0_f64, 1920.0_f64, 1080.0_f64);
+        let start = Instant::now();
+        let mut last_activity = Instant::now();
 
         if let Some(overlay) = app.get_webview_window("overlay") {
             if let Ok(Some(m)) = overlay.primary_monitor() {
@@ -467,6 +569,7 @@ pub fn start_mouse_hook(app: AppHandle) {
 
         loop {
             unsafe {
+                let t = start.elapsed().as_secs_f64() * 1000.0;
                 let ev = CGEventCreate(std::ptr::null());
                 if !ev.is_null() {
                     let pt = CGEventGetLocation(ev);
@@ -474,6 +577,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                     if (pt.x - prev_x).abs() > 0.5 || (pt.y - prev_y).abs() > 0.5 {
                         prev_x = pt.x;
                         prev_y = pt.y;
+                        last_activity = Instant::now();
 
                         // Multi-monitor check on macOS
                         if pt.x < cur_mon.0
@@ -498,7 +602,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                                             let _ = app.emit_to(
                                                 "overlay",
                                                 "pet-monitor-changed",
-                                                PointerPayload { x: pt.x - cur_mon.0, y: pt.y - cur_mon.1 },
+                                                PointerPayload { x: pt.x - cur_mon.0, y: pt.y - cur_mon.1, t },
                                             );
                                             break;
                                         }
@@ -510,7 +614,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                         let _ = app.emit_to(
                             "overlay",
                             "pet-pointer",
-                            PointerPayload { x: pt.x - cur_mon.0, y: pt.y - cur_mon.1 },
+                            PointerPayload { x: pt.x - cur_mon.0, y: pt.y - cur_mon.1, t },
                         );
                     }
                 }
@@ -539,11 +643,16 @@ pub fn start_mouse_hook(app: AppHandle) {
                 if m && !prev_m {
                     let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "middle" });
                 }
+                if (l, r, m) != (prev_l, prev_r, prev_m) {
+                    last_activity = Instant::now();
+                    let _ = app.emit_to("overlay", "pet-held", l || r || m);
+                }
                 prev_l = l;
                 prev_r = r;
                 prev_m = m;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            let in_use = last_activity.elapsed() < Duration::from_millis(120);
+            std::thread::sleep(Duration::from_millis(if in_use { 7 } else { 20 }));
         }
     });
 }

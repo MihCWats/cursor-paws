@@ -29,8 +29,10 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 - **11 Handcrafted 3D Plush Characters**
   - `Orange Tabby` *(default)*, `Black Cat`, `Tuxedo Cat`, `Calico Cat`, `Siamese Cat`, `Grey Tabby`, `Fox`, `Bunny`, `Bear`, `Puppy`, and `Santa Paws`—each with species-specific ears, continuous tapered spline tails, coat markings, and synthesized voices.
 - **Custom Cursors (Default: Red Laser Dot)**
-  - **Red Laser Dot:** Glowing red dot with fast-motion streak, click flare, and smooth power-down dim right before your pet falls asleep.
-  - **Character-Matched Cat Paw:** Sculpted 4-toe plush paw centered right on the click hotspot, automatically matching your active pet's real paw fur, toe beans, and contrast rim.
+  - **Red Laser Dot:** Glowing red dot with a tapering streak behind fast moves. It fills up while you hold a button, sends out a ring when you let go, and dims right before your pet falls asleep.
+  - **Character-Matched Cat Paw:** Plush paw centered right on the click hotspot, matching your active pet's fur, toe beans, and contrast rim. It floats over the screen, presses down as you click, grabs as you drag, and swipes as you scroll.
+  - **Shows What's Under It (Windows):** Both change over links, text, and window edges, and step aside when an app brings its own pointer or hides it, like a video player does.
+  - **Keeps Up With Your Hand:** Drawn at your screen's own refresh rate while you move.
   - **Normal Pointer:** Keep your standard OS cursor anytime.
 - **Expressive 3D Procedural Reactions**
   - Move & Chase (`Walk` / `Run`), Left / Right / Middle Click (`Left Paw`, `Right Paw`, `Bear-Hug Both Paws`), Drag (`Drag` with both front paws hooked over the pointer while the hind legs trot along), Scroll Wheel (`Somersault`: one notch rocks it, a few tip it over, fast scrolling sends it rolling), Petting (`Purr & Hearts`: stroke back and forth over it and it stomps its feet happily, faster and with more purring the longer you go on), Hard Shake / Fast Circles (`Spin & Fall` with orbiting stars & vertigo spiral eyes), and Idle (`Sit` → `Lie Down` → `Sleep` with a `64px` anti-bump wake deadzone), and Waking (a stretch and a yawn if you're gentle, a startled hop if you click or flick the pointer away).
@@ -38,7 +40,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
   - **Double-bump the top screen edge** (or left-click the system tray icon) to send your pet off-screen: it crouches, wiggles and dashes away—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet back: it peeks in over the edge, looks around and hops in!
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
   - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
-  - Dirty-rect transparent compositing + adaptive FPS (`60fps` active → `30fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
+  - Dirty-rect transparent compositing + adaptive FPS (your screen's refresh rate while the pointer moves → `60fps` active → `30fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
   - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Sound Effects (off by default), White Outline, Hide Edge, Cursor mode, and Launch at Startup.
 
 <p align="center">
@@ -68,7 +70,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 
 - **100% offline & zero telemetry:** Cursor Paws makes zero network requests, collects zero data, and stores preferences solely in local app storage.
 - **Why does Windows use a mouse hook & cursor API?**
-  - Pointer position/clicks use lightweight `GetCursorPos` / `GetAsyncKeyState` polling, while scroll wheel uses a lock-free `WH_MOUSE_LL` atomic counter (`<5ns`, never blocks input).
+  - Pointer position, shape, and clicks use lightweight `GetCursorPos` / `GetCursorInfo` / `GetAsyncKeyState` polling. A tiny lock-free `WH_MOUSE_LL` hook counts the scroll wheel and wakes the polling when you move, and never blocks input.
   - Custom cursor modes (`Red Laser Dot` / `Cat Paw`) temporarily replace standard OS cursors via `SetSystemCursor`, intentionally keep `OCR_CROSS` visible, auto-suspend during Windows Snipping Tool (`Win+Shift+S`), and always restore your system cursor on pause, quit, or panic.
 - **Unsigned binary notice (Windows SmartScreen / macOS Gatekeeper):**
   - Pre-built open-source releases are currently unsigned, so Windows may show *"Windows protected your PC"* (**More info → Run anyway**) and macOS may ask you to allow the app in **System Settings → Privacy & Security**.

@@ -6,7 +6,6 @@ import { getSkin, normalizeSkin } from './engine/skins.js';
 import { createBasePose, lerpPose } from './engine/skeleton.js';
 import { evaluateClip, gaitCycleLength, getClip } from './engine/animations.js';
 import { renderCat } from './engine/renderer.js';
-import { drawCharacterPawCursor } from './engine/paw_cursor.js';
 import {
   TAU, COS_P, SIN_P, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic,
 } from './engine/math3d.js';
@@ -16,6 +15,7 @@ import {
 import {
   beginPetting, createPetting, createStrokes, feelStroke, isStroking, pettingPose, purring, stepPetting, strokePetting,
 } from './engine/petting.js';
+import { createHand, drawHand, flashHand, isHandBusy, scrollHand, stepHand, tapHand } from './engine/pointers.js';
 import { createRoll, pushRoll, rollPose, stepRoll } from './engine/roll.js';
 import { afterWake, createWake, startWake, stepWake, wakePose } from './engine/wake.js';
 import { CatSynth } from './audio/synth.js';
@@ -85,7 +85,9 @@ const edgeBump = {
 
 const pointer = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
 // The latest pointer report and the span it covers, so towing can glide between the uneven native updates
-const report = { fromX: pointer.x, fromY: pointer.y, at: 0, span: 20, pace: 0 };
+const report = { fromX: pointer.x, fromY: pointer.y, at: 0, span: 20, pace: 0, sent: 0, since: 0, apart: Infinity };
+// The last report the pet looked at. It only looks now and then, since the pointer needs far more of them than it does
+const noticed = { x: pointer.x, y: pointer.y, at: 0 };
 const cat = {
   x: window.innerWidth * 0.5 - 40,
   y: window.innerHeight * 0.5,
@@ -296,16 +298,8 @@ function applyPose(clip, evaluated, dt, now) {
 let prevCatRect = null;
 let prevCursorRect = null;
 
-// Cat Paw / Laser Pointer cursor state
-const cursorPaw = {
-  x: pointer.x,
-  y: pointer.y,
-  tilt: 0,
-  squish: 0,
-};
-const laserTrail = [];
-const laserAt = { x: pointer.x, y: pointer.y }; // where the streak last reached
-let laserFlare = 0;
+// The laser dot or paw that stands in for the real pointer
+const hand = createHand(pointer.x, pointer.y);
 
 const shakeHistory = [];
 let lastFallTrigger = -Infinity;
@@ -412,7 +406,7 @@ function returnToScreen() {
   scurryElapsed = 0;
   cat.oneShot = null;
   cat.idleSeconds = 0;
-  if (cursorToy === 'laser') laserFlare = 0.75; // crisp laser power-up flare as cat returns!
+  flashHand(hand);
   synth.playVoice(skin.voice, 1.06);
   notifyTrayCatHidden(false);
 }
@@ -641,9 +635,8 @@ function followRadius() {
 /** Milliseconds between frames: smooth while anything moves, slower the deeper the rest. */
 function frameInterval(now) {
   const pointerMoving = now - lastPointerMoveAt < 240;
-  const toyMoving =
-    cursorToy !== 'none' &&
-    (pointerMoving || cursorPaw.squish > 0.02 || laserFlare > 0.02 || laserTrail.length > 0);
+  const toyMoving = cursorToy !== 'none' && (pointerMoving || isHandBusy(hand));
+  if (cursorToy !== 'none' && now - lastPointerMoveAt < 80) return 0; // your pointer: every refresh the screen has
   // Nothing changes on screen while the pet is hidden and the pointer is still
   if (catHideState === 'hidden') return toyMoving ? 16 : 1000;
 
@@ -663,12 +656,6 @@ function frameInterval(now) {
     (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
   if (isActive) return 16;
   return cat.clip === 'sleep' ? 66 : 33;
-}
-
-function resetLaserTrail() {
-  laserTrail.length = 0;
-  laserAt.x = pointer.x;
-  laserAt.y = pointer.y;
 }
 
 async function connectTauriEvents() {
@@ -706,7 +693,7 @@ async function connectTauriEvents() {
     const ly = y / dpr;
     pointer.x = report.fromX = lx;
     pointer.y = report.fromY = ly;
-    resetLaserTrail();
+    hand.streak.length = 0;
     edgeBump.phase = 0;
     if (catHideState === 'shown') {
       // Bring the pet smoothly onto the new monitor right next to where your cursor entered!
@@ -726,7 +713,7 @@ async function connectTauriEvents() {
   });
 
   await listen('pet-pointer', (e) => {
-    const { x, y } = e.payload;
+    const { x, y, t } = e.payload;
     const isMac = navigator.platform.toLowerCase().includes('mac');
     const dpr = isMac ? 1 : (window.devicePixelRatio || 1);
     const lx = x / dpr;
@@ -735,32 +722,39 @@ async function connectTauriEvents() {
     checkEdgeDoubleBump(lx, ly, now);
     lastPointerMoveAt = now;
     recordStroke(lx, ly, now); // the slowest strokes too
-    if (Math.hypot(lx - pointer.x, ly - pointer.y) > 3) {
+    if (now - noticed.at >= 18 && Math.hypot(lx - noticed.x, ly - noticed.y) > 3) {
       if (catHideState === 'shown') {
         const resting = cat.clip === 'sleep' || cat.clip === 'lieDown';
         if (resting) {
-          if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
+          if (!cat.sleepAnchor) cat.sleepAnchor = { x: noticed.x, y: noticed.y };
           const wakeDist = Math.hypot(lx - cat.sleepAnchor.x, ly - cat.sleepAnchor.y);
           if (wakeDist >= WAKE_MOVE_DIST) {
             cat.idleSeconds = 0;
             cat.clip = 'idle';
             cat.sleepAnchor = null;
-            if (cursorToy === 'laser') laserFlare = 0.75; // crisp laser wake-up ignition flare!
+            flashHand(hand);
           }
         } else {
           if (cat.idleSeconds > 4.5 && cursorToy === 'laser') {
-            laserFlare = 0.75;
+            flashHand(hand);
           }
           // Petting and shaking only count while it is on its feet
           if (cat.roll.active) shakeHistory.length = 0;
           else if (!cat.dragging) recordShake(lx, ly, now);
         }
       }
+      Object.assign(noticed, { x: lx, y: ly, at: now });
     }
     report.fromX = pointer.x;
     report.fromY = pointer.y;
     if (now - report.at > 200) report.pace = 0;
-    report.span = clamp(now - report.at, 8, 40);
+    // Events arrive unevenly, so go by when the pointer was there. The quickest one shows how far the clocks are apart
+    const sent = t ?? now;
+    const apart = now - sent;
+    report.apart = apart > report.apart + 200 ? apart : Math.min(report.apart + 0.02, apart); // far off after a sleep
+    report.span = clamp(sent - report.sent, 4, 40);
+    report.sent = sent;
+    report.since = sent + report.apart;
     report.pace = lerp((Math.hypot(lx - pointer.x, ly - pointer.y) / report.span) * 1000, report.pace, Math.exp(-report.span / 25));
     report.at = now;
     pointer.x = lx;
@@ -769,9 +763,7 @@ async function connectTauriEvents() {
 
   await listen('pet-click', (e) => {
     if (!visible) return;
-    // Click squish on Cat Paw / bright pulse flare on Laser Pointer (works even when cat is hidden!)
-    if (cursorToy === 'paw') cursorPaw.squish = 1;
-    if (cursorToy === 'laser') laserFlare = 1;
+    tapHand(hand); // even while the pet is hidden
 
     if (catHideState !== 'shown') return;
     cat.sleepAnchor = null;
@@ -788,7 +780,16 @@ async function connectTauriEvents() {
     }
   });
 
+  await listen('pet-held', (e) => {
+    hand.held = Boolean(e.payload);
+  });
+
+  await listen('pet-shape', (e) => {
+    hand.shape = String(e.payload);
+  });
+
   await listen('pet-drag', (e) => {
+    hand.dragging = Boolean(e.payload);
     if (catHideState !== 'shown') {
       cat.dragging = false;
       return;
@@ -802,13 +803,14 @@ async function connectTauriEvents() {
   });
 
   await listen('pet-scroll', (e) => {
+    const notches = -(e.payload?.delta || -120) / 120;
+    scrollHand(hand, notches);
     if (!visible || catHideState !== 'shown') return;
     if (cat.dragging) return; // it has its paws full
     if (cat.oneShot === 'meow') {
       cat.oneShot = null;
       cat.targetPoseYaw = null;
     }
-    const notches = -(e.payload?.delta || -120) / 120;
     if (cat.oneShot) {
       if (PAW_CLIPS.has(cat.oneShot)) cat.rollNext = clamp(cat.rollNext + notches, -3, 3);
       return; // finishes its press or fall first
@@ -835,9 +837,7 @@ async function connectTauriEvents() {
     const raw = String(e.payload || 'none');
     cursorToy = raw === 'yarn' ? 'paw' : raw;
     persistCurrentPrefs();
-    resetLaserTrail();
-    laserFlare = 0;
-    cursorPaw.squish = 0;
+    hand.streak.length = 0;
     if (prevCursorRect) {
       ctx.clearRect(prevCursorRect.x, prevCursorRect.y, prevCursorRect.w, prevCursorRect.h);
       prevCursorRect = null;
@@ -923,93 +923,37 @@ window.addEventListener('pointermove', (e) => {
 
 let lastRenderTime = performance.now();
 
+/**
+ * Where to draw the pointer: the last report, plus the little way it has moved on since. That keeps its steps even and
+ * it hardly trails behind the real one. A pointer that slows down or stops is drawn exactly where it is.
+ */
+function leadPointer(now) {
+  const age = Math.max(0, now - report.since);
+  const vx = (pointer.x - report.fromX) / report.span;
+  const vy = (pointer.y - report.fromY) / report.span;
+  const lead = Math.min(age, 8) * smoothstep(0.15, 0.6, Math.hypot(vx, vy)) * smoothstep(24, 13, age);
+  return { x: pointer.x + vx * lead, y: pointer.y + vy * lead };
+}
+
 function renderCursorToy(dt, now, allowSleepDim) {
   if (cursorToy === 'none') return;
+  const at = leadPointer(now);
+  stepHand(hand, at.x, at.y, dt);
 
-  // When the cat is hidden off-screen, render a crisp, high-contrast white pointer dot
-  // (pure white core + subtle dark rim & halo) so it stays effortless to see on both light & dark apps!
-  if (catHideState === 'hidden') {
-    laserFlare *= Math.exp(-10 * dt);
-    cursorPaw.squish *= Math.exp(-12 * dt);
-    resetLaserTrail();
-    prevCursorRect = drawHiddenWhitePointer(ctx, pointer.x, pointer.y, Math.max(laserFlare, cursorPaw.squish));
-    return;
-  }
+  // A plain dot while the pet is away, so it stays easy to see on both light and dark apps
+  let plain = 0;
+  if (catHideState === 'hidden') plain = 1;
+  else if (catHideState === 'scurrying_out') plain = clamp(scurryElapsed / 0.3, 0, 1);
+  else if (catHideState === 'scurrying_in') plain = 1 - clamp(scurryElapsed / 0.24, 0, 1);
 
-  if (cursorToy === 'paw') {
-    const px = pointer.x;
-    const py = pointer.y;
-    const mdx = px - cursorPaw.x;
-    cursorPaw.x = px;
-    cursorPaw.y = py;
-    cursorPaw.tilt = lerp(cursorPaw.tilt, clamp(mdx * 0.018, -0.25, 0.25), 1 - Math.exp(-14 * dt));
-    cursorPaw.squish *= Math.exp(-13 * dt);
-    if (catHideState === 'scurrying_out') {
-      const fadeT = clamp(scurryElapsed / 0.30, 0, 1);
-      ctx.save();
-      ctx.globalAlpha = 1 - fadeT;
-      const r1 = drawCharacterPawCursor(ctx, px, py, skin, {
-        tilt: cursorPaw.tilt,
-        squish: cursorPaw.squish,
-        stickerOutline,
-      });
-      ctx.restore();
-      ctx.save();
-      ctx.globalAlpha = fadeT;
-      const r2 = drawHiddenWhitePointer(ctx, px, py, cursorPaw.squish * 0.4);
-      ctx.restore();
-      const minX = Math.min(r1.x, r2.x);
-      const minY = Math.min(r1.y, r2.y);
-      const maxX = Math.max(r1.x + r1.w, r2.x + r2.w);
-      const maxY = Math.max(r1.y + r1.h, r2.y + r2.h);
-      prevCursorRect = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-    } else {
-      prevCursorRect = drawCharacterPawCursor(ctx, px, py, skin, {
-        tilt: cursorPaw.tilt,
-        squish: cursorPaw.squish,
-        stickerOutline,
-      });
-    }
-  } else if (cursorToy === 'laser') {
-    laserFlare *= Math.exp(-10 * dt);
-    const lx = pointer.x;
-    const ly = pointer.y;
-    if (Math.hypot(lx - laserAt.x, ly - laserAt.y) > 2.5) {
-      if (!laserTrail.length) laserTrail.push({ x: laserAt.x, y: laserAt.y, life: 0.14 });
-      laserTrail.push({ x: lx, y: ly, life: 0.14 });
-      if (laserTrail.length > 10) laserTrail.shift();
-      laserAt.x = lx;
-      laserAt.y = ly;
-    }
-    for (let i = laserTrail.length - 1; i >= 0; i--) {
-      laserTrail[i].life -= dt;
-      if (laserTrail[i].life <= 0) laserTrail.splice(i, 1);
-    }
-    if (catHideState === 'scurrying_out') {
-      const fadeT = clamp(scurryElapsed / 0.30, 0, 1);
-      const r1 = drawLaserPointer(ctx, lx, ly, laserTrail, laserFlare * (1 - fadeT), now * 0.001, lerp(1.0, 0.2, fadeT));
-      ctx.save();
-      ctx.globalAlpha = fadeT;
-      const r2 = drawHiddenWhitePointer(ctx, lx, ly, laserFlare * 0.4);
-      ctx.restore();
-      const minX = Math.min(r1.x, r2.x);
-      const minY = Math.min(r1.y, r2.y);
-      const maxX = Math.max(r1.x + r1.w, r2.x + r2.w);
-      const maxY = Math.max(r1.y + r1.h, r2.y + r2.h);
-      prevCursorRect = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-    } else {
-      // Laser powers down smoothly right before cat lies down to sleep (4.5s -> 6.8s idle)
-      let laserPower = 1.0;
-      if (catHideState === 'scurrying_in') {
-        laserPower = lerp(0.45, 1.0, clamp(scurryElapsed / 0.24, 0, 1));
-      } else if (allowSleepDim && cat.idleSeconds > 4.5) {
-        const fadeT = clamp((cat.idleSeconds - 4.5) / 2.3, 0, 1);
-        const flicker = fadeT < 0.35 ? 1 - Math.abs(Math.sin(now * 0.03)) * 0.25 * (1 - fadeT / 0.35) : 1;
-        laserPower = lerp(1.0, 0.16, fadeT * fadeT) * flicker;
-      }
-      prevCursorRect = drawLaserPointer(ctx, lx, ly, laserTrail, laserFlare, now * 0.001, laserPower);
-    }
+  // The laser powers down smoothly right before the pet lies down to sleep (4.5s -> 6.8s idle)
+  let power = 1;
+  if (allowSleepDim && cat.idleSeconds > 4.5) {
+    const fadeT = clamp((cat.idleSeconds - 4.5) / 2.3, 0, 1);
+    const flicker = fadeT < 0.35 ? 1 - Math.abs(Math.sin(now * 0.03)) * 0.25 * (1 - fadeT / 0.35) : 1;
+    power = lerp(1, 0.16, fadeT * fadeT) * flicker;
   }
+  prevCursorRect = drawHand(ctx, hand, cursorToy, skin, { plain, power, stickerOutline });
 }
 
 function loop(now) {
@@ -1338,114 +1282,3 @@ function renderFrame(now) {
 }
 
 startLoop();
-
-/**
- * Glowing crimson cat-toy laser pointer dot with soft neon halo, subtle shimmer,
- * fading fast-motion streak, click flare, and exact dirty bounding rect!
- */
-function drawLaserPointer(ctx, x, y, trail, flare, t, power = 1.0) {
-  const p = clamp(power, 0.12, 1.0);
-  const shimmer = 1 + Math.sin(t * 28) * 0.08 * p + flare * 0.55;
-  const haloR = (6 + 10 * p) * shimmer;
-  let minX = x - haloR - 4;
-  let minY = y - haloR - 4;
-  let maxX = x + haloR + 4;
-  let maxY = y + haloR + 4;
-
-  ctx.save();
-
-  // Faint crimson motion streak when whipping the laser fast!
-  if (trail.length > 1 && p > 0.35) {
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (let i = 1; i < trail.length; i++) {
-      const a = trail[i - 1];
-      const b = trail[i];
-      const alpha = clamp(b.life / 0.14, 0, 1) * 0.45 * p;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = `rgba(255, 24, 48, ${alpha})`;
-      ctx.lineWidth = 4.2 * (b.life / 0.14);
-      ctx.stroke();
-
-      if (a.x - 6 < minX) minX = a.x - 6;
-      if (a.y - 6 < minY) minY = a.y - 6;
-      if (a.x + 6 > maxX) maxX = a.x + 6;
-      if (a.y + 6 > maxY) maxY = a.y + 6;
-    }
-  }
-
-  // Soft outer red laser glow halo (fades gently into a tiny dim dot when cat is about to sleep)
-  const glow = ctx.createRadialGradient(x, y, 0.8, x, y, haloR);
-  glow.addColorStop(0, `rgba(255, 255, 255, ${0.98 * p})`);
-  glow.addColorStop(0.24, `rgba(255, 36, 56, ${0.92 * p})`);
-  glow.addColorStop(0.58, `rgba(255, 16, 40, ${0.34 * p})`);
-  glow.addColorStop(1, 'rgba(255, 0, 24, 0)');
-  ctx.beginPath();
-  ctx.arc(x, y, haloR, 0, Math.PI * 2);
-  ctx.fillStyle = glow;
-  ctx.fill();
-
-  // Intense bright laser pinpoint core (softens to faint resting red dot when dimmed)
-  ctx.beginPath();
-  ctx.arc(x, y, (2.2 + 1.4 * p) * (1 + flare * 0.35), 0, Math.PI * 2);
-  ctx.fillStyle = `rgba(255, 36, 56, ${clamp(0.25 + 0.75 * p, 0, 1)})`;
-  ctx.fill();
-
-  if (p > 0.3) {
-    ctx.beginPath();
-    ctx.arc(x, y, 1.9 * p * (1 + flare * 0.25), 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(255, 255, 255, ${p})`;
-    ctx.fill();
-  }
-
-  ctx.restore();
-
-  return {
-    x: Math.floor(minX),
-    y: Math.floor(minY),
-    w: Math.ceil(maxX - minX),
-    h: Math.ceil(maxY - minY),
-  };
-}
-
-/**
- * Crisp, high-contrast white cursor dot for when the cat is hidden off-screen:
- * pure white core + clean dark outline & soft drop shadow so it stands out on both light & dark UIs!
- */
-function drawHiddenWhitePointer(ctx, x, y, flare = 0) {
-  const r = 5.4 * (1 + flare * 0.24);
-  const haloR = r + 5.5;
-
-  ctx.save();
-
-  // Subtle dark shadow halo for visibility over bright white backgrounds
-  const shadow = ctx.createRadialGradient(x, y, r * 0.6, x, y, haloR);
-  shadow.addColorStop(0, 'rgba(12, 16, 24, 0.42)');
-  shadow.addColorStop(0.55, 'rgba(12, 16, 24, 0.18)');
-  shadow.addColorStop(1, 'rgba(12, 16, 24, 0)');
-  ctx.beginPath();
-  ctx.arc(x, y, haloR, 0, Math.PI * 2);
-  ctx.fillStyle = shadow;
-  ctx.fill();
-
-  // Crisp pure white cursor dot with high-contrast dark rim
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.fillStyle = '#ffffff';
-  ctx.fill();
-  ctx.lineWidth = 1.65;
-  ctx.strokeStyle = 'rgba(15, 20, 28, 0.85)';
-  ctx.stroke();
-
-  ctx.restore();
-
-  const pad = Math.ceil(haloR + 3);
-  return {
-    x: Math.floor(x - pad),
-    y: Math.floor(y - pad),
-    w: pad * 2,
-    h: pad * 2,
-  };
-}

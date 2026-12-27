@@ -32,9 +32,20 @@ const TOES = [
   { x:  8.2, y: -2.2, rx: 3.15, ry: 4.15, rot:  0.44 },
 ];
 
-function fillUnifiedPawBase(ctx, expand = 0) {
+/** The toes spread while the paw presses down and curl in to grab. */
+function poseToes(press, curl, spread) {
+  return TOES.map((t) => ({
+    x: t.x * (1 + 0.2 * spread - 0.12 * curl),
+    y: (t.y + 1) * (1 + 0.2 * spread - 0.5 * curl) - 1,
+    rx: t.rx * (1 + 0.06 * press),
+    ry: t.ry * (1 - 0.3 * curl),
+    rot: t.rot,
+  }));
+}
+
+function fillUnifiedPawBase(ctx, toes, expand = 0) {
   // Draw overlapping toes + palm + soft inner webbing so the silhouette is plush and gap-free
-  for (const t of TOES) {
+  for (const t of toes) {
     ctx.beginPath();
     ctx.ellipse(t.x, t.y, t.rx + expand, t.ry + expand, t.rot, 0, Math.PI * 2);
     ctx.fill();
@@ -55,10 +66,10 @@ function fillUnifiedPawBase(ctx, expand = 0) {
   ctx.fill();
 }
 
-function clipUnifiedPaw(ctx) {
+function clipUnifiedPaw(ctx, toes) {
   // Single clean clip path matching the exact silhouette for coat markings / socks / spots
   ctx.beginPath();
-  for (const t of TOES) {
+  for (const t of toes) {
     ctx.moveTo(t.x + t.rx, t.y);
     ctx.ellipse(t.x, t.y, t.rx, t.ry, t.rot, 0, Math.PI * 2);
   }
@@ -83,17 +94,12 @@ function getBeanColor(skin, isDarkCoat) {
 }
 
 /**
- * Renders a sculpted, character-matched Cat/Animal Paw cursor.
- * Hotspot (x, y) aligns precisely with the upper-left pointing toe tip for crisp clicking!
- * Returns the exact dirty bounding rect { x, y, w, h } for low-CPU overlay clearing.
+ * Draws the character's paw with its middle on (x, y). It floats a little above the screen: `press` puts it down,
+ * `lift` raises it, `curl` pulls the toes in to grab and `spread` fans them out (all 0 to 1).
  */
-export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
-  const {
-    tilt = 0,
-    squish = 0,
-    size = 0.85,
-    stickerOutline = false,
-  } = options;
+export function drawPaw(ctx, x, y, skin, options = {}) {
+  const { tilt = 0, press = 0, curl = 0, spread = 0, lift = 0, size = 0.85, stickerOutline = false } = options;
+  const toes = poseToes(press, curl, spread);
 
   const coat = skin?.coat || '#eb8224';
   // Use the character's actual foot/paw fur (`pawTip`) as the primary paw color!
@@ -115,30 +121,36 @@ export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(-0.14 + tilt);
-  const s = size;
-  ctx.scale(s * (1 + squish * 0.14), s * (1 - squish * 0.14));
+  const s = size * 1.04 * (1 - 0.13 * press + 0.05 * lift);
+  ctx.scale(s * (1 + 0.05 * press), s * (1 - 0.05 * press));
   // Center the paw directly on the (x, y) click hotspot so pressing with the center of the paw clicks right on target!
   ctx.translate(0, -0.5);
 
-  // 1. Soft drop shadow for clear depth on any window
+  // 1. Soft shadow on the screen below, further away the higher the paw is
+  const high = 1 - 0.85 * press + 0.7 * lift;
   ctx.save();
-  ctx.translate(1.2, 2.2);
-  ctx.fillStyle = isDark ? 'rgba(0, 0, 0, 0.34)' : 'rgba(18, 16, 14, 0.24)';
-  fillUnifiedPawBase(ctx, 1.5);
+  ctx.rotate(0.14 - tilt);
+  ctx.translate(1.6 * high, 1.5 + 4.2 * high);
+  const shadow = ctx.createRadialGradient(0, 0, 5, 0, 0, 14.5 + 1.5 * high);
+  shadow.addColorStop(0, isDark ? 'rgba(0, 0, 0, 0.42)' : 'rgba(18, 16, 14, 0.34)');
+  shadow.addColorStop(0.6, isDark ? 'rgba(0, 0, 0, 0.3)' : 'rgba(18, 16, 14, 0.22)');
+  shadow.addColorStop(1, 'rgba(18, 16, 14, 0)');
+  ctx.fillStyle = shadow;
+  ctx.fillRect(-18, -18, 36, 36);
   ctx.restore();
 
   // 2. High-contrast visibility rim (white/light rim on dark paws like Midnight/Fox/Siamese so they pop on dark mode,
   //    crisp dark contour on white paws like Orange Tabby/Tuxedo/Bunny so they pop on bright pages!)
   if (stickerOutline) {
     ctx.fillStyle = '#ffffff';
-    fillUnifiedPawBase(ctx, 3.0);
+    fillUnifiedPawBase(ctx, toes, 3.0);
   }
   if (isDark) {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
-    fillUnifiedPawBase(ctx, 1.75);
+    fillUnifiedPawBase(ctx, toes, 1.75);
   } else {
     ctx.fillStyle = isVeryLight ? 'rgba(26, 22, 20, 0.88)' : 'rgba(28, 20, 14, 0.84)';
-    fillUnifiedPawBase(ctx, 1.55);
+    fillUnifiedPawBase(ctx, toes, 1.55);
   }
 
   // 3. Plush 3D-shaded paw fur fill matching the character's actual paws!
@@ -147,11 +159,23 @@ export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
   furGrad.addColorStop(0.62, pawFur);
   furGrad.addColorStop(1, furDark);
   ctx.fillStyle = furGrad;
-  fillUnifiedPawBase(ctx, 0);
+  fillUnifiedPawBase(ctx, toes, 0);
+
+  // Every toe is a round little cushion of its own
+  for (const t of toes) {
+    const toeGrad = ctx.createRadialGradient(t.x - 1, t.y - 1.8, 0.4, t.x, t.y, t.ry * 1.25);
+    toeGrad.addColorStop(0, furLight);
+    toeGrad.addColorStop(0.55, pawFur);
+    toeGrad.addColorStop(1, furDark);
+    ctx.fillStyle = toeGrad;
+    ctx.beginPath();
+    ctx.ellipse(t.x, t.y, t.rx, t.ry, t.rot, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // 4. Clipped character-specific coat markings (clean paws — no tacked-on bottom stripe!)
   ctx.save();
-  clipUnifiedPaw(ctx);
+  clipUnifiedPaw(ctx, toes);
 
   if (skin?.pattern === 'tabby' && skin.stripe && !hasDistinctSock) {
     ctx.strokeStyle = skin.stripe;
@@ -190,7 +214,7 @@ export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
   // 5. Tiny bear claw nubs on top of toes for Bear species
   if (skin?.species === 'bear') {
     ctx.fillStyle = '#2d1c10';
-    for (const t of TOES) {
+    for (const t of toes) {
       ctx.save();
       ctx.translate(t.x, t.y);
       ctx.rotate(t.rot);
@@ -204,7 +228,7 @@ export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
   // 6. Sculpted plush toe beans + plump heart-shaped main palm pad (with glossy highlights!)
   const beanColor = getBeanColor(skin || {}, isDark);
 
-  for (const t of TOES) {
+  for (const t of toes) {
     ctx.save();
     ctx.translate(t.x, t.y + 0.35);
     ctx.rotate(t.rot);
@@ -240,12 +264,4 @@ export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
   ctx.fill();
 
   ctx.restore();
-
-  const pad = Math.ceil(26 * s);
-  return {
-    x: Math.floor(x - pad),
-    y: Math.floor(y - pad),
-    w: pad * 2,
-    h: pad * 2,
-  };
 }
