@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<!--
+  The README demo, played by the real app: src/overlay.js runs on a virtual clock while a script moves the
+  pointer, clicks, drags and scrolls. record.py opens this page and collects the frames.
+  To look at one moment, serve it through record.py's handler and add ?width=960&fps=60&mode=still&at=12.5
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Cursor Paws demo stage</title>
+  <style>body { margin: 0; background: #ddd; } #overlay-canvas { display: none; }</style>
+</head>
+<body>
+<canvas id="overlay-canvas"></canvas>
+<script type="module">
+const params = new URLSearchParams(location.search);
+const W = Number(params.get('width') || 1280);
+const FPS = Number(params.get('fps') || 60);
+const EVERY = Number(params.get('every') || 1);
+const MODE = params.get('mode') || 'still';
+const VIEW_W = 560; // desktop pixels across the picture, so the pet at its default size is a close-up
+const VIEW_H = 315;
+const H = Math.round((W * VIEW_H) / VIEW_W);
+const K = W / VIEW_W;
+const TAU = Math.PI * 2;
+const FONT = '"Segoe UI", system-ui, -apple-system, sans-serif';
+
+/** Sends one piece to record.py, again if the connection drops. Pieces are numbered, so a repeat does no harm. */
+async function post(path, body) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await fetch(path, { method: 'POST', body, signal: AbortSignal.timeout(5000) });
+    } catch (error) {
+      if (tries === 6) throw error;
+      await new Promise((r) => setTimeout(r, 50 * tries));
+    }
+  }
+}
+const fail = (error) => post('/done', JSON.stringify({ error: String(error?.stack || error) }));
+addEventListener('error', (e) => fail(e.error || e.message));
+addEventListener('unhandledrejection', (e) => fail(e.reason));
+
+// ---- The app, on a clock that only moves when we say so ----
+const native = { fetch: window.fetch };
+let clock = 100000;
+let queued = [];
+performance.now = () => clock;
+window.requestAnimationFrame = (cb) => queued.push(cb);
+window.cancelAnimationFrame = () => {};
+let seed = 7;
+Math.random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+for (const [key, value] of [['innerWidth', VIEW_W], ['innerHeight', VIEW_H], ['devicePixelRatio', 1]]) {
+  Object.defineProperty(window, key, { value });
+}
+addEventListener('resize', (e) => e.stopImmediatePropagation(), true); // the app would shrink its canvas back
+localStorage.clear();
+const app = {};
+window.__TAURI__ = { event: { listen: async (name, cb) => { app[name] = cb; }, emit: async () => {} } };
+const send = (name, payload) => app[name]({ payload });
+
+const overlay = document.getElementById('overlay-canvas');
+await import('/src/overlay.js');
+const { getSkin } = await import('/src/engine/skins.js');
+const { cat, setSkin, arm } = window.__demo;
+overlay.width = W;
+overlay.height = H;
+const overlayCtx = overlay.getContext('2d');
+const clearRect = overlayCtx.clearRect.bind(overlayCtx);
+let stepping = false;
+let redrawn = false;
+overlayCtx.clearRect = () => {
+  if (!stepping || redrawn) return;
+  redrawn = true; // the app repaints everything it clears, so wipe the whole layer once per repaint
+  overlayCtx.save();
+  overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+  clearRect(0, 0, W, H);
+  overlayCtx.restore();
+};
+send('tray-toggle-shadow', false); // off by default in the app too
+send('tray-set-hide-edge', 'off');
+send('tray-toggle-sound', false);
+
+// ---- Small helpers ----
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const mix = (a, b, t) => a + (b - a) * t;
+const ease = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const easeOut = (t) => 1 - (1 - clamp(t, 0, 1)) ** 3;
+const pop = (t) => { t = clamp(t, 0, 1) - 1; return 1 + 2.4 * t * t * t + 1.4 * t * t; };
+const approach = (rate) => 1 - Math.exp(-rate / FPS);
+
+const mouse = { x: 0, y: 0 };
+function point(x, y) {
+  mouse.x = x;
+  mouse.y = y;
+  send('pet-pointer', { x, y });
+}
+
+/** Smooth path through [seconds, x, y] keys, with no kinks in speed. */
+function path(keys) {
+  const slope = (i, axis) => {
+    const a = keys[Math.max(0, i - 1)];
+    const b = keys[Math.min(keys.length - 1, i + 1)];
+    return (b[axis] - a[axis]) / (b[0] - a[0]);
+  };
+  return (t) => {
+    let i = 0;
+    while (i < keys.length - 2 && t > keys[i + 1][0]) i++;
+    const [a, b] = [keys[i], keys[i + 1]];
+    const h = b[0] - a[0];
+    const u = clamp((t - a[0]) / h, 0, 1);
+    return [1, 2].map((axis) => {
+      const [m0, m1] = [slope(i, axis) * h, slope(i + 1, axis) * h];
+      const [u2, u3] = [u * u, u * u * u];
+      return (2 * u3 - 3 * u2 + 1) * a[axis] + (u3 - 2 * u2 + u) * m0 + (3 * u2 - 2 * u3) * b[axis] + (u3 - u2) * m1;
+    });
+  };
+}
+
+/** Runs `fn(seconds, 0..1)` once per frame. */
+function* during(seconds, fn) {
+  const frames = Math.round(seconds * FPS);
+  for (let i = 1; i <= frames; i++) {
+    fn(i / FPS, i / frames);
+    yield;
+  }
+}
+
+/** Calls each [seconds, action] once when its time comes. */
+function cues(list) {
+  const left = [...list];
+  return (t) => { while (left.length && t >= left[0][0]) left.shift()[1](); };
+}
+
+// ---- What the scenes control ----
+let time = 0;
+const cam = { x: 280, y: 157.5, z: 1, tx: 280, ty: 157.5, tz: 1, rate: 5 };
+const look = (x, y, z, rate = 5) => Object.assign(cam, { tx: x, ty: y, tz: z, rate });
+const caption = { now: null, before: null, since: -9 };
+const say = (text, icon, accent) => {
+  if (caption.now?.text === text) return;
+  Object.assign(caption, { before: caption.now, now: { text, icon, accent, dot: -1 }, since: time });
+};
+const key = { x: 0, y: 0, shown: 0, target: 0, down: 0 };
+const file = { x: 0, y: 0, shown: 0, target: 0, held: false, tilt: 0, spin: 0, lastX: 0, name: 1, inside: 0 };
+const folder = { x: 0, y: 0, shown: 0, target: 0, open: 0, openTo: 0, gulpAt: -9 };
+const ripples = [];
+
+// ---- The film ----
+const PARADE = ['midnight', 'tuxedo', 'calico', 'siamese', 'smoke', 'fox', 'bunny', 'bear', 'puppy', 'santa', 'marmalade'];
+
+function* parade() {
+  const slice = 0.34;
+  const heading = Math.PI * 0.2;
+  const speed = 128;
+  const total = PARADE.length * slice;
+  const at = (t) => [292 + Math.cos(heading) * speed * (t - total), 212 + Math.sin(heading) * speed * (t - total)];
+  send('tray-set-cursor-toy', 'paw');
+  setSkin(PARADE[0]);
+  const warmUp = 1.2; // reach a steady walk before the film starts
+  const [x, y] = at(-warmUp);
+  point(x, y);
+  Object.assign(cat, { x: x - Math.cos(heading) * 78, y: y - Math.sin(heading) * 78, yaw: heading });
+  for (let i = -Math.round(warmUp * FPS); i < 0; i++) {
+    point(...at(i / FPS));
+    Object.assign(cam, { x: cat.x + 38, y: cat.y - 6 });
+    look(cam.x, cam.y, 1.2);
+    cam.z = 1.2;
+    yield 'skip';
+  }
+  let shown = -1;
+  let shownSize = 1.45;
+  yield* during(total, (t) => {
+    const index = Math.min(PARADE.length - 1, Math.floor((t - 0.001) / slice));
+    if (index !== shown) {
+      shown = index;
+      setSkin(PARADE[index]);
+      const skin = getSkin(PARADE[index]);
+      say(skin.name, 'dot', ['calico', 'bunny', 'puppy', 'siamese'].includes(skin.id) ? '#eb8224' : skin.coat);
+      caption.now.dot = index;
+    }
+    const beat = clamp((t - index * slice) / 0.2, 0, 1) % 1;
+    const size = 1.45 * (1 + Math.sin(beat * Math.PI) * 0.06);
+    if (size !== shownSize) send('tray-set-scale', (shownSize = size));
+    point(...at(t));
+    Object.assign(cam, { x: cat.x + 38, y: cat.y - 6 });
+    look(cam.x, cam.y, 1.2);
+  });
+}
+
+function* chase() {
+  send('tray-set-cursor-toy', 'laser');
+  say('Strolls at your pace', 'move', '#ff2a3c');
+  const route = path([
+    [0, 292, 212], [0.9, 378, 212], [1.2, 446, 182], [1.45, 540, 158], [1.63, 578, 186], [1.82, 540, 230],
+    [2.1, 420, 236], [2.4, 292, 200], [2.7, 206, 198], [2.95, 190, 207],
+  ]);
+  yield* during(2.95, (t) => {
+    if (t > 1.1) say('Sprints when you do', 'move', '#ff2a3c');
+    look(mix(284, cat.x + 20, 0.45), 166, t < 2.3 ? 0.98 : 1.1, 3.8);
+    point(...route(t));
+  });
+}
+
+function* presses() {
+  send('tray-set-cursor-toy', 'paw');
+  Object.assign(key, { x: 190, y: 207, target: 1 });
+  look(230, 178, 1.28, 4);
+  const press = (button, name, lands) => [
+    [0, () => { send('pet-click', { button }); say(name, button, '#eb8224'); }],
+    [lands, () => { key.down = 1; ripples.push({ x: key.x, y: key.y, at: time, big: button === 'middle' }); }],
+  ];
+  const shots = [['left', 'Left click', 0.18], ['right', 'Right click', 0.18], ['middle', 'Middle click', 0.25]];
+  say('Left click', 'left', '#eb8224');
+  const run = cues(shots.flatMap(([button, name, lands], i) =>
+    press(button, name, lands).map(([t, act]) => [0.3 + i * 0.78 + t, act])));
+  yield* during(2.6, (t) => {
+    run(t);
+    point(190, 207);
+  });
+  key.target = 0;
+}
+
+function* drag() {
+  say('Hold & drag', 'left', '#3b82f6');
+  Object.assign(file, { x: 190, y: 207, lastX: 190, name: 1, inside: 0, tilt: 0, spin: 0 });
+  Object.assign(folder, { x: 482, y: 226 });
+  look(306, 180, 1.02, 3.4);
+  const route = path([
+    [0.5, 190, 207], [0.85, 150, 190], [1.2, 136, 192], [1.6, 214, 208], [2.1, 330, 194], [2.65, 450, 194], [2.95, 482, 203], [3.1, 482, 204],
+  ]);
+  const run = cues([
+    [0.12, () => { file.target = 1; }],
+    [0.26, () => { folder.target = 1; }],
+    [0.34, () => send('pet-click', { button: 'left' })],
+    [0.52, () => { file.held = true; send('pet-drag', true); }],
+    [2.45, () => { folder.openTo = 1; }],
+    [3.15, () => { send('pet-drag', false); file.held = false; }],
+    [3.42, () => { folder.openTo = 0; folder.gulpAt = time; file.target = 0; }],
+  ]);
+  yield* during(3.8, (t) => {
+    run(t);
+    point(...(t < 0.5 ? [190, 207] : route(t)));
+    if (file.held) Object.assign(file, { x: mouse.x, y: mouse.y, name: Math.max(0, file.name - 6 / FPS) });
+    if (!file.held && t > 3.1) file.inside = ease((t - 3.15) / 0.26);
+  });
+  folder.target = 0;
+}
+
+/** Stays close to the pet, with the pointer parked just ahead of it. */
+const follow = (z = 1.25, rate = 3.2) => look(cat.x + 28, cat.y - 8, z, rate);
+
+function* scroll() {
+  send('tray-set-cursor-toy', 'laser');
+  say('Scroll to roll', 'scroll', '#eb8224');
+  const [x, y] = [mouse.x, mouse.y];
+  const spot = [cat.x + 67, cat.y + 5];
+  const run = cues([0.06, 0.16, 0.26, 0.36, 0.46, 0.56].map((t) => [t, () => send('pet-scroll', { delta: -120 })])
+    .concat([0.7, 0.8, 0.9, 1.0].map((t) => [t, () => send('pet-scroll', { delta: 120 })])));
+  yield* during(1.2, (t) => {
+    run(t);
+    point(mix(x, spot[0], ease(t / 0.4)), mix(y, spot[1], ease(t / 0.4)));
+    follow();
+  });
+  cat.scrollVel = 0;
+}
+
+function* purr() {
+  say('Gentle shake to purr', 'shake', '#f59e0b');
+  arm('purr');
+  const [x, y] = [mouse.x, mouse.y];
+  yield* during(1.95, (t) => {
+    const wiggle = Math.min(1, t / 0.15) * (1 - ease((t - 1.2) / 0.5));
+    point(x + Math.sin(t * TAU * 4.2) * 13 * wiggle, y + Math.sin(t * TAU * 2.1) * 2 * wiggle);
+    if (cat.oneShot) cat.oneShotTime += 0.3 / FPS;
+    follow();
+  });
+}
+
+function* tumble() {
+  say('Hard shake to spin & fall', 'shake', '#eab308');
+  arm('fall');
+  const [x, y] = [mouse.x, mouse.y];
+  yield* during(2.8, (t) => {
+    const size = 30 * ease(t / 0.12) * (1 - ease((t - 0.45) / 0.3));
+    const angle = t * TAU * 4.6;
+    point(x + 6 + Math.cos(angle) * size, y + Math.sin(angle) * size * 0.8);
+    if (cat.oneShot) cat.oneShotTime += 0.4 / FPS;
+    follow();
+  });
+}
+
+function* rest() {
+  say('Rests when you do', 'still', '#6366f1');
+  const [x, y] = [mouse.x, mouse.y];
+  cat.oneShot = null;
+  cat.idleSeconds = 3.45;
+  yield* during(3.1, (t) => {
+    // Hours of patience in three seconds: sit, dim the laser, lie down, sleep
+    const hurry = t < 0.4 ? 0.2 : cat.idleSeconds < 7.2 ? 4.4 : cat.idleSeconds < 9.3 ? 0.7 : 0;
+    cat.idleSeconds += hurry / FPS;
+    point(x, y);
+    look(cat.x + 26, cat.y - 6, 1.32, 1.6);
+  });
+}
+
+function* film() {
+  for (const scene of [parade, chase, presses, drag, scroll, purr, tumble, rest]) yield* scene();
+}
+
+// ---- Drawing ----
+const stage = document.createElement('canvas');
+stage.width = W;
+stage.height = H;
+document.body.append(stage);
+const g = stage.getContext('2d', { alpha: false });
+let drawnCam = { ...cam };
+
+function rounded(x, y, w, h, r) {
+  g.beginPath();
+  g.roundRect(x, y, w, h, r);
+}
+
+function softShadow(alpha, blur, y) {
+  g.shadowColor = `rgba(15, 23, 42, ${alpha})`;
+  g.shadowBlur = blur * K; // canvas shadows ignore the transform
+  g.shadowOffsetY = y * K;
+}
+
+function noShadow() {
+  g.shadowColor = 'transparent';
+  g.shadowBlur = 0;
+  g.shadowOffsetY = 0;
+}
+
+function drawKey() {
+  if (key.shown < 0.02) return;
+  const sink = key.down * 3.4;
+  g.save();
+  g.translate(key.x, key.y);
+  g.scale(key.shown, key.shown);
+  softShadow(0.14, 5, 2);
+  g.fillStyle = '#d9dde5';
+  rounded(-25, -10, 50, 25, 8);
+  g.fill();
+  noShadow();
+  g.fillStyle = key.down > 0.3 ? '#ffe9d2' : '#ffffff';
+  g.strokeStyle = key.down > 0.3 ? '#eb8224' : '#cbd0da';
+  g.lineWidth = 1.1;
+  rounded(-25, -14 + sink, 50, 25, 8);
+  g.fill();
+  g.stroke();
+  g.restore();
+}
+
+function drawRipples() {
+  for (const r of ripples) {
+    const t = (time - r.at) / 0.42;
+    if (t < 0 || t >= 1) continue;
+    g.save();
+    g.globalAlpha = (1 - t) * 0.8;
+    g.strokeStyle = '#eb8224';
+    g.lineWidth = 1.8 * (1 - t) + 0.4;
+    g.beginPath();
+    g.ellipse(r.x, r.y, (r.big ? 58 : 46) * easeOut(t) + 12, (r.big ? 33 : 26) * easeOut(t) + 8, 0, 0, TAU);
+    g.stroke();
+    g.restore();
+  }
+}
+
+function drawFish(x, y, s) {
+  g.save();
+  g.translate(x, y);
+  g.scale(s, s);
+  g.fillStyle = '#ff8a5c';
+  g.beginPath();
+  g.moveTo(6, 0);
+  g.quadraticCurveTo(13, -7, 14, -5.5);
+  g.quadraticCurveTo(11.5, 0, 14, 5.5);
+  g.quadraticCurveTo(13, 7, 6, 0);
+  g.fill();
+  g.beginPath();
+  g.ellipse(-1, 0, 9.5, 6, 0, 0, TAU);
+  g.fill();
+  g.fillStyle = '#ffc3a3';
+  g.beginPath();
+  g.ellipse(-1.5, 2.2, 6.4, 2.8, 0, 0, TAU);
+  g.fill();
+  g.fillStyle = '#26262b';
+  g.beginPath();
+  g.arc(-6, -1.2, 1.35, 0, TAU);
+  g.fill();
+  g.restore();
+}
+
+/** A picture of a fish, hanging from the point where it is held. */
+function drawFile() {
+  if (file.shown < 0.02) return;
+  const [w, h] = [44, 50];
+  const s = file.shown * mix(1, 0.72, file.inside);
+  g.save();
+  g.translate(mix(file.x, folder.x, file.inside), file.y + file.inside * 14);
+  g.rotate(file.tilt * (1 - file.inside));
+  g.scale(s, s);
+  g.translate(0, -7);
+  softShadow(file.held ? 0.2 : 0.13, file.held ? 9 : 5, file.held ? 5 : 2);
+  g.fillStyle = '#ffffff';
+  g.beginPath();
+  g.moveTo(-w / 2 + 5, 0);
+  g.lineTo(w / 2 - 11, 0);
+  g.lineTo(w / 2, 11);
+  g.lineTo(w / 2, h - 5);
+  g.quadraticCurveTo(w / 2, h, w / 2 - 5, h);
+  g.lineTo(-w / 2 + 5, h);
+  g.quadraticCurveTo(-w / 2, h, -w / 2, h - 5);
+  g.lineTo(-w / 2, 5);
+  g.quadraticCurveTo(-w / 2, 0, -w / 2 + 5, 0);
+  g.fill();
+  noShadow();
+  g.strokeStyle = '#c6cedb';
+  g.lineWidth = 1.1;
+  g.stroke();
+  g.fillStyle = '#dbe3ee';
+  g.beginPath();
+  g.moveTo(w / 2 - 11, 0);
+  g.lineTo(w / 2 - 11, 8);
+  g.quadraticCurveTo(w / 2 - 11, 11, w / 2 - 8, 11);
+  g.lineTo(w / 2, 11);
+  g.fill();
+  g.fillStyle = '#d8efff';
+  rounded(-w / 2 + 5, 15, w - 10, h - 20, 4);
+  g.fill();
+  drawFish(-1, 30, 1.12);
+  g.restore();
+  if (file.name > 0.02) label('fish.png', file.x, file.y + 53 * file.shown, file.name * file.shown);
+}
+
+function label(text, x, y, alpha) {
+  g.save();
+  g.globalAlpha = clamp(alpha, 0, 1);
+  g.font = `600 9.5px ${FONT}`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillStyle = '#4b5160';
+  g.fillText(text, x, y);
+  g.restore();
+}
+
+function folderTransform() {
+  const t = (time - folder.gulpAt) / 0.5;
+  const squash = t > 0 && t < 1 ? Math.sin(t * Math.PI * 3) * (1 - t) * 0.16 : 0;
+  g.translate(folder.x, folder.y + 24);
+  g.scale(folder.shown * (1 + squash), folder.shown * (1 - squash));
+}
+
+function drawFolderBack() {
+  if (folder.shown < 0.02) return;
+  g.save();
+  folderTransform();
+  softShadow(0.15, 6, 3);
+  g.fillStyle = '#4c86ea';
+  g.beginPath();
+  g.moveTo(-36, -46);
+  g.quadraticCurveTo(-36, -51, -31, -51);
+  g.lineTo(-13, -51);
+  g.lineTo(-7, -44);
+  g.lineTo(31, -44);
+  g.quadraticCurveTo(36, -44, 36, -39);
+  g.lineTo(36, -5);
+  g.quadraticCurveTo(36, 0, 31, 0);
+  g.lineTo(-31, 0);
+  g.quadraticCurveTo(-36, 0, -36, -5);
+  g.fill();
+  g.restore();
+}
+
+function drawFolderFront() {
+  if (folder.shown < 0.02) return;
+  g.save();
+  folderTransform();
+  const top = mix(-37, -25, folder.open);
+  const flare = folder.open * 6;
+  g.fillStyle = '#78aeff';
+  g.beginPath();
+  g.moveTo(-36 - flare + 4, top);
+  g.lineTo(36 + flare - 4, top);
+  g.quadraticCurveTo(36 + flare, top, 36 + flare - 0.6, top + 4);
+  g.lineTo(36, -5);
+  g.quadraticCurveTo(35.4, 0, 31, 0);
+  g.lineTo(-31, 0);
+  g.quadraticCurveTo(-35.4, 0, -36, -5);
+  g.lineTo(-36 - flare + 0.6, top + 4);
+  g.quadraticCurveTo(-36 - flare, top, -36 - flare + 4, top);
+  g.fill();
+  g.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  const cy = top * 0.46;
+  const s = mix(1, 0.72, folder.open);
+  for (const [px, py, rx, ry] of [[0, 2.6, 5.2, 4.2], [-6.4, -2, 1.9, 2.5], [-2.3, -5, 2, 2.7], [2.3, -5, 2, 2.7], [6.4, -2, 1.9, 2.5]]) {
+    g.beginPath();
+    g.ellipse(px, cy + py * s, rx, ry * s, 0, 0, TAU);
+    g.fill();
+  }
+  g.restore();
+  label('Treats', folder.x, folder.y + 33, folder.shown);
+}
+
+/** A small mouse that shows what the hand is doing. */
+function drawMouseIcon(x, y, kind, accent) {
+  const t = time - caption.since;
+  let [ox, turn] = [0, 0];
+  if (kind === 'shake') ox = Math.sin(t * TAU * 4) * 3;
+  if (kind === 'move') ox = Math.sin(t * TAU * 1.2) * 2;
+  if (kind === 'still') turn = 0;
+  g.save();
+  g.translate(x + ox, y);
+  g.rotate(turn);
+  g.lineWidth = 2.2;
+  g.strokeStyle = '#27272a';
+  g.fillStyle = '#ffffff';
+  rounded(-9, -13, 18, 26, 9);
+  g.fill();
+  g.save();
+  g.clip();
+  g.fillStyle = accent;
+  if (kind === 'left') g.fillRect(-9, -13, 9, 12);
+  if (kind === 'right') g.fillRect(0, -13, 9, 12);
+  g.restore();
+  rounded(-9, -13, 18, 26, 9);
+  g.stroke();
+  g.lineWidth = 1.6;
+  if (kind === 'left' || kind === 'right') {
+    g.beginPath();
+    g.moveTo(-9, -1);
+    g.lineTo(9, -1);
+    g.moveTo(0, -13);
+    g.lineTo(0, -1);
+    g.stroke();
+  } else {
+    const wheel = kind === 'scroll' ? ((t * 22) % 7) - 3.5 : 0;
+    g.fillStyle = kind === 'middle' || kind === 'scroll' ? accent : '#27272a';
+    rounded(-2, -8 + wheel * 0.6, 4, kind === 'middle' ? 8 : 6, 2);
+    g.fill();
+  }
+  g.restore();
+}
+
+function drawCaption() {
+  if (!caption.now) return;
+  const t = caption.before ? time - caption.since : 9; // the very first caption is simply there
+  const quick = caption.now.dot >= 0;
+  g.save();
+  g.scale(W / 1280, W / 1280); // captions are laid out on a 1280 x 720 picture
+  g.font = `700 23px ${FONT}`;
+  const widthOf = (c) => (c ? g.measureText(c.text).width + (c.icon === 'dot' ? 58 : 74) : 0);
+  const wide = widthOf(caption.now);
+  const w = caption.before ? mix(widthOf(caption.before), wide, easeOut(t / (quick ? 0.12 : 0.24))) : wide;
+  const [x, y, h] = [640 - w / 2, 628, 50];
+  g.shadowColor = 'rgba(15, 23, 42, 0.10)';
+  g.shadowBlur = 18 * (W / 1280);
+  g.shadowOffsetY = 4 * (W / 1280);
+  g.fillStyle = '#ffffff';
+  rounded(x, y, w, h, 25);
+  g.fill();
+  noShadow();
+  g.strokeStyle = '#dfe2e8';
+  g.lineWidth = 1.5;
+  g.stroke();
+  g.save();
+  rounded(x, y, w, h, 25);
+  g.clip();
+  const fade = clamp(t / (quick ? 0.07 : 0.16), 0, 1);
+  g.globalAlpha = fade;
+  const lift = (1 - easeOut(t / 0.2)) * (quick ? 0 : 10);
+  if (caption.now.icon === 'dot') {
+    g.fillStyle = caption.now.accent;
+    g.beginPath();
+    g.arc(x + 25, y + h / 2, 6.5, 0, TAU);
+    g.fill();
+  } else {
+    drawMouseIcon(x + 31, y + h / 2, caption.now.icon, caption.now.accent);
+  }
+  g.fillStyle = '#18181b';
+  g.textBaseline = 'middle';
+  g.fillText(caption.now.text, x + (caption.now.icon === 'dot' ? 41 : 52), y + h / 2 + 0.5 + lift);
+  g.restore();
+  if (caption.now.dot >= 0) {
+    PARADE.forEach((_, i) => {
+      const on = i === caption.now.dot;
+      g.fillStyle = on ? '#eb8224' : '#d9d9dc';
+      g.beginPath();
+      g.arc(640 + (i - (PARADE.length - 1) / 2) * 15, 699, on ? 4.6 : 2.8, 0, TAU);
+      g.fill();
+    });
+  }
+  g.textAlign = 'right';
+  g.font = `700 16px ${FONT}`;
+  g.fillStyle = '#a1a1a8';
+  g.fillText('Cursor Paws', 1252, 694);
+  g.restore();
+}
+
+function settleProps() {
+  for (const prop of [key, file, folder]) {
+    // Pop in with a little overshoot, shrink away quickly
+    prop.pop = clamp((prop.pop ?? 0) + (prop.target ? 3.6 : -7) / FPS, 0, 1);
+    prop.shown = prop.target ? pop(prop.pop) : ease(prop.pop);
+  }
+  key.down *= Math.exp(-7 / FPS);
+  folder.open += (folder.openTo - folder.open) * approach(14);
+  // The held picture swings like a sheet of paper
+  const vx = (file.x - file.lastX) * FPS;
+  file.lastX = file.x;
+  const pull = file.held ? clamp(vx * 0.0021, -0.6, 0.6) : 0;
+  file.spin += ((pull - file.tilt) * 130 - file.spin * 11) / FPS;
+  file.tilt += file.spin / FPS;
+}
+
+function drawFrame() {
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, W, H);
+  const s = K * drawnCam.z;
+  g.setTransform(s, 0, 0, s, W / 2 - drawnCam.x * s, H / 2 - drawnCam.y * s);
+  drawKey();
+  drawRipples();
+  drawFolderBack();
+  drawFile();
+  drawFolderFront();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.drawImage(overlay, 0, 0);
+  drawCaption();
+}
+
+/** One frame of app time, then one frame of picture. */
+function advance() {
+  const a = approach(cam.rate);
+  cam.x = mix(cam.x, cam.tx, a);
+  cam.y = mix(cam.y, cam.ty, a);
+  cam.z = mix(cam.z, cam.tz, a);
+  const s = K * cam.z;
+  overlayCtx.setTransform(s, 0, 0, s, W / 2 - cam.x * s, H / 2 - cam.y * s);
+  clock += 1000 / FPS;
+  const run = queued;
+  queued = [];
+  stepping = true;
+  redrawn = false;
+  for (const cb of run) cb(clock);
+  stepping = false;
+  if (redrawn) drawnCam = { ...cam }; // the app skips repaints while resting; keep the props lined up with it
+  settleProps();
+}
+
+// ---- Recording ----
+async function openEncoder() {
+  let sent = Promise.resolve();
+  let count = 0;
+  const encoder = new VideoEncoder({
+    output(chunk, meta) {
+      if (meta?.decoderConfig?.description) {
+        const { description, colorSpace } = meta.decoderConfig;
+        const bytes = new Uint8Array(description.buffer ?? description, description.byteOffset ?? 0, description.byteLength);
+        const config = { width: W, height: H, description: [...bytes], fullRange: Boolean(colorSpace?.fullRange), colorSpace };
+        sent = sent.then(() => post('/config', JSON.stringify(config)));
+      }
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      const n = count++;
+      sent = sent.then(() => post(`/chunk?n=${n}&key=${chunk.type === 'key' ? 1 : 0}`, data));
+    },
+    error: fail,
+  });
+  encoder.configure({
+    codec: 'avc1.64002a', width: W, height: H, framerate: FPS, bitrate: 3_200_000,
+    bitrateMode: 'variable', latencyMode: 'quality', avc: { format: 'avc' },
+  });
+  return { encoder, flush: async () => { await encoder.flush(); await sent; } };
+}
+
+const video = MODE === 'video' ? await openEncoder() : null;
+const stillAt = Number(params.get('at') || 0);
+let index = 0;
+for (const mark of film()) {
+  advance();
+  if (mark === 'skip') continue;
+  time = (index + 1) / FPS;
+  if (MODE === 'video') {
+    drawFrame();
+    const frame = new VideoFrame(stage, { timestamp: Math.round((index * 1e6) / FPS), duration: Math.round(1e6 / FPS) });
+    video.encoder.encode(frame, { keyFrame: index % (FPS * 2) === 0 });
+    frame.close();
+    while (video.encoder.encodeQueueSize > 4) await new Promise((r) => setTimeout(r, 2));
+  } else if (MODE === 'frames' && index % EVERY === 0) {
+    drawFrame();
+    await post(`/frame?n=${index / EVERY}`, await new Promise((r) => stage.toBlob(r, 'image/png')));
+  } else if (MODE === 'still' && time >= stillAt) {
+    drawFrame();
+    break;
+  }
+  index++;
+}
+if (video) await video.flush();
+document.title = `done ${time.toFixed(2)}s`;
+if (MODE !== 'still') await post('/done', JSON.stringify({ pieces: Math.ceil(index / (MODE === 'frames' ? EVERY : 1)) }));
+</script>
+</body>
+</html>

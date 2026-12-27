@@ -15,18 +15,19 @@ Cursor Paws intentionally has **zero frontend build tools or npm dependencies**�
 │       ├── math3d.js       # 3D Euler rotations, isometric projection, easing
 │       ├── skeleton.js     # Multi-species 3D articulated rig & pose blending
 │       ├── animations.js   # Procedural animation clips
-│       ├── renderer.js     # Plush 2D Canvas renderer, accessories, capes & FX
+│       ├── renderer.js     # Plush 2D Canvas renderer, accessories & FX
 │       ├── paw_cursor.js   # Character-matched sculpted paw cursor renderer
-│       ├── powers.js       # Superhero particle trail & click burst engine
 │       └── skins.js        # Built-in 11 handcrafted plush characters
 ├── src-tauri/
 │   ├── tauri.conf.json     # Tauri v2 window & bundle configuration
 │   └── src/
 │       ├── main.rs         # System tray menus, checkmarks, hotkeys, overlay HWND setup
 │       ├── mouse_hook.rs   # Low-CPU global cursor/click/scroll/app-open & multi-monitor tracking
-│       ├── os_cursor.rs    # Safe OS cursor hide/restore with Snipping Tool & panic safety
+│       ├── os_cursor.rs    # Safe OS cursor hide/restore with Snipping Tool, UAC & panic safety
+│       ├── cursor_guard.rs # Windows helper that restores the cursor if the pet is force-closed
 │       └── autostart.rs    # Zero-dep Launch at Startup (Windows Registry / macOS LaunchAgent)
 └── scripts/
+    ├── demo/               # Records the README demo (MP4 + GIF) from the real app code
     ├── generate_icons.py   # Procedural icon generator (PNG/ICO/ICNS)
     └── prepare_dist.py     # Copies overlay frontend assets into dist/ for Tauri
 ```
@@ -49,6 +50,6 @@ Run `src-tauri/target/release/cursor-paws.exe` (Windows) or `src-tauri/target/re
 
 ## Guidelines
 
-- **Keep CPU & memory low:** The desktop overlay uses dirty-rect clearing (`prevCatRect`, `prevFxRect`, `prevCursorRect`) and adaptive FPS—avoid full-screen per-frame redraws or unbounded particle arrays.
-- **Cursor safety first:** Any changes to `os_cursor.rs` must guarantee the system cursor is restored on exit, pause, Snipping Tool activation, and panic.
+- **Keep CPU & memory low:** The desktop overlay uses dirty-rect clearing (`prevCatRect`, `prevCursorRect`) and adaptive FPS—avoid full-screen per-frame redraws or unbounded particle arrays.
+- **Cursor safety first:** Any changes to `os_cursor.rs` must guarantee the system cursor is restored on exit, pause, Snipping Tool activation, UAC prompts, panic, and force-close.
 - **Original work only:** All code, artwork, and synthesized audio must be original and compatible with the MIT License.
