@@ -35,6 +35,8 @@ fn apply_cursor_state() {
         return;
     }
     if should_hide {
+        #[cfg(windows)]
+        crate::cursor_guard::start();
         hide_platform_cursor();
     } else {
         restore_platform_cursor();
@@ -85,7 +87,7 @@ fn hide_platform_cursor() {
 }
 
 #[cfg(windows)]
-fn restore_platform_cursor() {
+pub fn restore_platform_cursor() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_SETCURSORS};
     unsafe {
         SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);

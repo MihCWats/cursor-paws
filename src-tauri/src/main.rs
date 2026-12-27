@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+#[cfg(windows)]
+mod cursor_guard;
 mod mouse_hook;
 mod os_cursor;
 
@@ -357,6 +359,11 @@ fn update_tray_hidden_visual(app: &AppHandle, hidden: bool) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if cursor_guard::run_if_requested() {
+        return;
+    }
+
     // Always restore the real OS cursor if anything ever panics!
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
