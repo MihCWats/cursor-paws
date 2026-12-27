@@ -66,7 +66,7 @@ const send = (name, payload) => app[name]({ payload });
 const overlay = document.getElementById('overlay-canvas');
 await import('/src/overlay.js');
 const { getSkin } = await import('/src/engine/skins.js');
-const { cat, setSkin, armShake } = window.__demo;
+const { cat, hidden, setSkin, armShake, shift } = window.__demo;
 overlay.width = W;
 overlay.height = H;
 const overlayCtx = overlay.getContext('2d');
@@ -82,7 +82,7 @@ overlayCtx.clearRect = () => {
   overlayCtx.restore();
 };
 send('tray-toggle-shadow', false); // off by default in the app too
-send('tray-set-hide-edge', 'off');
+send('tray-set-hide-edge', 'top');
 send('tray-toggle-sound', false);
 
 // ---- Small helpers ----
@@ -97,7 +97,9 @@ const mouse = { x: 0, y: 0 };
 function point(x, y) {
   mouse.x = x;
   mouse.y = y;
+  clock += 1000 / FPS; // where the pointer is in the picture about to be drawn
   send('pet-pointer', { x, y });
+  clock -= 1000 / FPS;
 }
 
 /** Smooth path through [seconds, x, y] keys, with no kinks in speed. */
@@ -145,169 +147,262 @@ const say = (text, icon, accent) => {
   if (caption.now?.text === text) return;
   Object.assign(caption, { before: caption.now, now: { text, icon, accent, dot: -1 }, since: time });
 };
+const mood = { from: '#fff1dc', to: '#fff1dc', since: -9 };
+const light = (color) => Object.assign(mood, { from: mood.to, to: color, since: time }); // spreads out from the pet
 const key = { x: 0, y: 0, shown: 0, target: 0, down: 0 };
 const file = { x: 0, y: 0, shown: 0, target: 0, held: false, tilt: 0, spin: 0, lastX: 0, name: 1, inside: 0 };
 const folder = { x: 0, y: 0, shown: 0, target: 0, open: 0, openTo: 0, gulpAt: -9 };
+const page = { x: 0, y: 0, shown: 0, target: 0, scroll: 0, scrollTo: 0 };
 const ripples = [];
+const puffs = [];
+const bumps = [];
+const star = { id: 'marmalade', since: -9, size: 1.45 };
+
+/** Another character takes over, with a hop in size and a puff. */
+function cast(id, puff = true) {
+  star.id = id;
+  star.since = time;
+  setSkin(id);
+  if (puff) puffs.push({ x: cat.x, y: cat.y - 34, at: time });
+}
+
+const buttons = { held: false, shape: 'arrow' };
+function hold(held) {
+  if (held !== buttons.held) send('pet-held', (buttons.held = held));
+}
+function shape(name) {
+  if (name !== buttons.shape) send('pet-shape', (buttons.shape = name));
+}
+
+/** Keeps the pet in the picture, with the pointer just ahead of it. */
+const follow = (z = 1.5, rate = 3.2, dx = 30, dy = -14) => look(cat.x + dx, cat.y + dy, z, rate);
 
 // ---- The film ----
-const PARADE = ['midnight', 'tuxedo', 'calico', 'siamese', 'smoke', 'fox', 'bunny', 'bear', 'puppy', 'santa', 'marmalade'];
+// One long take that loops: it ends where it starts, with the pet gone and the pointer waiting at the top edge.
+const DOOR = [306, 34];
+const AT_DOOR = { x: 280, y: 157.5 / 1.5, z: 1.5 };
+const DAY = '#fff1dc';
+const PARADE = ['marmalade', 'midnight', 'tuxedo', 'calico', 'siamese', 'smoke', 'bunny', 'bear', 'puppy', 'santa', 'fox'];
 
-function* parade() {
-  const slice = 0.34;
-  const heading = Math.PI * 0.2;
-  const speed = 128;
-  const total = PARADE.length * slice;
-  const at = (t) => [292 + Math.cos(heading) * speed * (t - total), 212 + Math.sin(heading) * speed * (t - total)];
-  send('tray-set-cursor-toy', 'paw');
-  setSkin(PARADE[0]);
-  const warmUp = 1.2; // reach a steady walk before the film starts
-  const [x, y] = at(-warmUp);
-  point(x, y);
-  Object.assign(cat, { x: x - Math.cos(heading) * 78, y: y - Math.sin(heading) * 78, yaw: heading });
-  for (let i = -Math.round(warmUp * FPS); i < 0; i++) {
-    point(...at(i / FPS));
-    Object.assign(cam, { x: cat.x + 38, y: cat.y - 6 });
-    look(cam.x, cam.y, 1.2);
-    cam.z = 1.2;
-    yield 'skip';
-  }
-  let shown = -1;
-  let shownSize = 1.45;
-  yield* during(total, (t) => {
-    const index = Math.min(PARADE.length - 1, Math.floor((t - 0.001) / slice));
-    if (index !== shown) {
-      shown = index;
-      setSkin(PARADE[index]);
-      const skin = getSkin(PARADE[index]);
-      say(skin.name, 'dot', ['calico', 'bunny', 'puppy', 'siamese'].includes(skin.id) ? '#eb8224' : skin.coat);
-      caption.now.dot = index;
-    }
-    const beat = clamp((t - index * slice) / 0.2, 0, 1) % 1;
-    const size = 1.45 * (1 + Math.sin(beat * Math.PI) * 0.06);
-    if (size !== shownSize) send('tray-set-scale', (shownSize = size));
-    point(...at(t));
-    Object.assign(cam, { x: cat.x + 38, y: cat.y - 6 });
-    look(cam.x, cam.y, 1.2);
+function* arrive() {
+  // Before the film starts: the pet is away and has just been called back
+  send('tray-set-cursor-toy', 'laser');
+  point(...DOOR);
+  send('tray-toggle-hide-cat');
+  while (!hidden()) yield 'skip';
+  for (let i = 0; i < FPS * 0.4; i++) yield 'skip';
+  send('tray-toggle-hide-cat');
+  for (let i = 0; i < FPS * 0.13; i++) yield 'skip';
+  Object.assign(cam, AT_DOOR);
+  look(cam.x, cam.y, cam.z);
+
+  say('A little friend for your cursor', 'paw', '#eb8224');
+  const route = path([[0.7, ...DOOR], [1.1, 326, 84], [1.5, 346, 140], [1.7, 356, 160]]);
+  yield* during(1.65, (t) => {
+    if (t > 0.7) point(...route(t));
+    if (t > 0.9) look(cat.x + 30, Math.max(120, cat.y - 4), 1.3, 3);
   });
 }
 
 function* chase() {
-  send('tray-set-cursor-toy', 'laser');
   say('Strolls at your pace', 'move', '#ff2a3c');
   const route = path([
-    [0, 292, 212], [0.9, 378, 212], [1.2, 446, 182], [1.45, 540, 158], [1.63, 578, 186], [1.82, 540, 230],
-    [2.1, 420, 236], [2.4, 292, 200], [2.7, 206, 198], [2.95, 190, 207],
+    [0, 354, 156], [0.45, 388, 186], [0.9, 446, 190], [1.15, 506, 160], [1.36, 548, 104], [1.56, 500, 56], [1.8, 380, 60],
+    [2.05, 236, 104], [2.25, 142, 160], [2.42, 120, 206], [2.6, 156, 240], [2.85, 214, 264],
   ]);
-  yield* during(2.95, (t) => {
-    if (t > 1.1) say('Sprints when you do', 'move', '#ff2a3c');
-    look(mix(284, cat.x + 20, 0.45), 166, t < 2.3 ? 0.98 : 1.1, 3.8);
+  yield* during(2.85, (t) => {
+    if (t > 1) say('Sprints when you do', 'move', '#ff2a3c');
+    look(mix(cat.x, mouse.x, 0.5), mix(cat.y, mouse.y, 0.5) + 8, t < 1 ? 1.35 : t < 2.2 ? 1.18 : 1.4, 4.2);
     point(...route(t));
   });
 }
 
-function* presses() {
+function* parade() {
+  const slice = 0.29;
+  const heading = Math.PI * 0.2;
   send('tray-set-cursor-toy', 'paw');
-  Object.assign(key, { x: 190, y: 207, target: 1 });
-  look(230, 178, 1.28, 4);
+  light('#e3f1ff');
+  const [x, y] = [mouse.x, mouse.y];
+  let gone = 0;
+  let shown = -1;
+  yield* during(PARADE.length * slice, (t) => {
+    const index = Math.min(PARADE.length - 1, Math.floor((t - 0.001) / slice));
+    if (index !== shown) {
+      shown = index;
+      cast(PARADE[index], false);
+      const skin = getSkin(star.id);
+      say(skin.name, 'dot', ['calico', 'bunny', 'puppy', 'siamese'].includes(skin.id) ? '#eb8224' : skin.coat);
+      caption.now.dot = index;
+    }
+    gone += mix(210, 132, ease(t / 0.3)) / FPS;
+    point(x + Math.cos(heading) * gone, y + Math.sin(heading) * gone);
+    look(cat.x + 34, cat.y + 10, 1.42, 7);
+  });
+}
+
+function* presses() {
+  light('#ffe9dd');
+  say('Left click', 'left', '#eb8224');
+  const [x, y] = [mouse.x, mouse.y];
+  Object.assign(key, { x: x + 21, y: y + 15, target: 1 });
   const press = (button, name, lands) => [
-    [0, () => { send('pet-click', { button }); say(name, button, '#eb8224'); }],
+    [0, () => { send('pet-click', { button }); hold(true); say(name, button, '#eb8224'); }],
     [lands, () => { key.down = 1; ripples.push({ x: key.x, y: key.y, at: time, big: button === 'middle' }); }],
+    [lands + 0.1, () => hold(false)],
   ];
   const shots = [['left', 'Left click', 0.18], ['right', 'Right click', 0.18], ['middle', 'Middle click', 0.25]];
-  say('Left click', 'left', '#eb8224');
   const run = cues(shots.flatMap(([button, name, lands], i) =>
-    press(button, name, lands).map(([t, act]) => [0.3 + i * 0.78 + t, act])));
-  yield* during(2.6, (t) => {
+    press(button, name, lands).map(([t, act]) => [0.42 + i * 0.68 + t, act])));
+  yield* during(2.42, (t) => {
     run(t);
-    point(190, 207);
+    const glide = 1 - Math.exp(-t / 0.16);
+    point(mix(x, key.x, glide), mix(y, key.y, glide));
+    look(key.x - 18, key.y - 40, 1.5, 4);
   });
   key.target = 0;
 }
 
 function* drag() {
-  say('Hold & drag', 'left', '#3b82f6');
-  Object.assign(file, { x: 190, y: 207, lastX: 190, name: 1, inside: 0, tilt: 0, spin: 0 });
-  Object.assign(folder, { x: 482, y: 226 });
-  look(306, 180, 1.02, 3.4);
+  light('#ddf3e6');
+  cast('siamese');
+  say('Helps you drag', 'left', '#3b82f6');
+  const [x, y] = [mouse.x, mouse.y];
+  Object.assign(file, { x, y, lastX: x, name: 1, inside: 0, tilt: 0, spin: 0 });
+  Object.assign(folder, { x: x + 236, y: y + 6 });
   const route = path([
-    [0.5, 190, 207], [0.85, 150, 190], [1.2, 136, 192], [1.6, 214, 208], [2.1, 330, 194], [2.65, 450, 194], [2.95, 482, 203], [3.1, 482, 204],
+    [0.4, x, y], [0.62, x - 40, y + 10], [0.88, x - 84, y + 28], [1.12, x - 60, y + 48], [1.42, x + 24, y + 38], [1.8, x + 120, y + 6],
+    [2.2, x + 204, y - 24], [2.45, x + 234, y - 17], [2.58, x + 236, y - 16],
   ]);
   const run = cues([
-    [0.12, () => { file.target = 1; }],
-    [0.26, () => { folder.target = 1; }],
-    [0.34, () => send('pet-click', { button: 'left' })],
-    [0.52, () => { file.held = true; send('pet-drag', true); }],
-    [2.45, () => { folder.openTo = 1; }],
-    [3.15, () => { send('pet-drag', false); file.held = false; }],
-    [3.42, () => { folder.openTo = 0; folder.gulpAt = time; file.target = 0; }],
+    [0.1, () => { file.target = 1; }],
+    [0.28, () => { send('pet-click', { button: 'left' }); hold(true); }],
+    [0.34, () => { folder.target = 1; }],
+    [0.4, () => { file.held = true; send('pet-drag', true); }],
+    [1.95, () => { folder.openTo = 1; }],
+    [2.62, () => { send('pet-drag', false); hold(false); file.held = false; }],
+    [2.88, () => { folder.openTo = 0; folder.gulpAt = time; file.target = 0; }],
   ]);
-  yield* during(3.8, (t) => {
+  yield* during(3.15, (t) => {
     run(t);
-    point(...(t < 0.5 ? [190, 207] : route(t)));
+    point(...(t < 0.4 ? [x, y] : route(t)));
+    look(mix(x + 84, mouse.x, 0.3), y + 7, 1.22, 3.4);
     if (file.held) Object.assign(file, { x: mouse.x, y: mouse.y, name: Math.max(0, file.name - 6 / FPS) });
-    if (!file.held && t > 3.1) file.inside = ease((t - 3.15) / 0.26);
+    if (!file.held && t > 2.5) file.inside = ease((t - 2.62) / 0.26);
   });
   folder.target = 0;
 }
 
-/** Stays close to the pet, with the pointer parked just ahead of it. */
-const follow = (z = 1.25, rate = 3.2) => look(cat.x + 28, cat.y - 8, z, rate);
-
-function* scroll() {
+function* browse() {
+  light('#e9e6ff');
+  cast('midnight');
   send('tray-set-cursor-toy', 'laser');
-  say('Scroll to roll', 'scroll', '#eb8224');
+  say('Spots links and text', 'move', '#ff2a3c');
   const [x, y] = [mouse.x, mouse.y];
-  const spot = [cat.x + 67, cat.y + 5];
-  const run = cues([0.06, 0.16, 0.26, 0.36, 0.46, 0.56].map((t) => [t, () => send('pet-scroll', { delta: -120 })])
-    .concat([0.7, 0.8, 0.9, 1.0].map((t) => [t, () => send('pet-scroll', { delta: 120 })])));
-  yield* during(1.2, (t) => {
+  Object.assign(page, { x: x - 136, y: y + 22, target: 1, scroll: 0, scrollTo: 0 });
+  const line = pageSpot('text', 1);
+  const link = pageSpot('link', 0);
+  const route = path([
+    [0, x, y], [0.45, page.x - 2, line.y - 4], [0.62, page.x - 14, line.y], [0.95, page.x - 40, line.y], [1.15, page.x - 56, link.y], [1.45, page.x - 66, link.y],
+    [1.75, page.x - 12, link.y + 8], [1.95, page.x - 4, link.y + 10],
+  ]);
+  const wheel = (t, way) => [t, () => { send('pet-scroll', { delta: way * -120 }); page.scrollTo += way * 53; }];
+  const run = cues([
+    [1.55, () => say('Scroll and it rolls', 'scroll', '#8b5cf6')],
+    ...[1.72, 1.8, 1.88, 1.96, 2.04, 2.12].map((t) => wheel(t, 1)),
+    ...[2.45, 2.54, 2.63, 2.72].map((t) => wheel(t, -1)),
+  ]);
+  const step = (t) => {
     run(t);
-    point(mix(x, spot[0], ease(t / 0.4)), mix(y, spot[1], ease(t / 0.4)));
-    follow();
-  });
-  while (cat.roll.active) yield* during(1 / FPS, () => follow()); // lands on its feet first
+    if (t < 1.95) point(...route(t));
+    shape(pageShape());
+    look(page.x, page.y + 7, 1.4, 4.5);
+  };
+  yield* during(3, step);
+  while (cat.roll.active) yield* during(1 / FPS, () => step(4)); // lands on its feet first
+  page.target = 0;
+  shape('arrow');
 }
 
 function* purr() {
-  say('Stroke it and it purrs', 'shake', '#f59e0b');
+  light('#ffe4ee');
+  cast('calico');
+  send('tray-set-cursor-toy', 'paw');
+  say('Pet it and it purrs', 'shake', '#ec4899');
   const [x, y] = [mouse.x, mouse.y];
-  yield* during(2.6, (t) => {
-    const stroke = Math.min(1, t / 0.15) * (1 - ease((t - 1.9) / 0.4));
-    point(x + Math.sin(t * TAU * 2.6) * 24 * stroke, y + Math.sin(t * TAU * 1.3) * 3 * stroke);
-    follow();
+  const side = Math.cos(cat.yaw) < 0 ? -1 : 1; // in front of it, wherever it looks
+  const spot = [cat.x + side * 34, cat.y - 4];
+  yield* during(2.4, (t) => {
+    const near = ease(t / 0.3);
+    const stroke = ease((t - 0.05) / 0.15) * (1 - ease((t - 2.1) / 0.3));
+    point(mix(x, spot[0], near) + Math.sin(t * TAU * 3) * 25 * stroke, mix(y, spot[1], near) + Math.sin(t * TAU * 1.5) * 3 * stroke);
+    follow(1.7, 4, side * 8, -22);
   });
 }
 
 function* tumble() {
-  say('Hard shake to spin & fall', 'shake', '#eab308');
+  light('#fff3c4');
+  cast('bear');
+  send('tray-set-cursor-toy', 'laser');
+  say('Shake hard and it gets dizzy', 'shake', '#eab308');
   armShake();
   const [x, y] = [mouse.x, mouse.y];
-  yield* during(2.8, (t) => {
-    const size = 30 * ease(t / 0.12) * (1 - ease((t - 0.45) / 0.3));
+  const side = Math.cos(cat.yaw) < 0 ? -1 : 1;
+  const spot = [cat.x + side * 66, cat.y + 6];
+  yield* during(2.25, (t) => {
+    const size = 34 * ease(t / 0.12) * (1 - ease((t - 0.45) / 0.3));
     const angle = t * TAU * 4.6;
-    point(x + 6 + Math.cos(angle) * size, y + Math.sin(angle) * size * 0.8);
-    if (cat.oneShot) cat.oneShotTime += 0.4 / FPS;
-    follow();
+    point(mix(x, spot[0], ease(t / 0.6)) + Math.cos(angle) * size, mix(y, spot[1], ease(t / 0.6)) + Math.sin(angle) * size * 0.8);
+    if (cat.oneShot) cat.oneShotTime += 0.75 / FPS;
+    follow(1.6, 3.2, side * 18, -24);
   });
 }
 
 function* rest() {
-  say('Rests when you do', 'still', '#6366f1');
-  const [x, y] = [mouse.x, mouse.y];
+  // Back to where the film started, unseen: everything moves by whole steps of the pattern on the floor
+  const [dx, dy] = [262 - cat.x, 158 - cat.y].map((d) => Math.round(d / GRID) * GRID);
+  shift(dx, dy);
+  for (const [a, b] of [['x', dx], ['y', dy], ['tx', dx], ['ty', dy]]) cam[a] += b;
+  for (const list of [puffs, ripples]) list.length = 0;
+
+  light('#2b3050');
+  cast('marmalade');
+  say('Naps when you rest', 'still', '#6366f1');
+  const [x, y] = [mouse.x + dx, mouse.y + dy];
   cat.oneShot = null;
-  cat.idleSeconds = 3.45;
-  yield* during(3.1, (t) => {
-    // Hours of patience in three seconds: sit, dim the laser, lie down, sleep
-    const hurry = t < 0.4 ? 0.2 : cat.idleSeconds < 7.2 ? 4.4 : cat.idleSeconds < 9.3 ? 0.7 : 0;
+  cat.idleSeconds = 4;
+  yield* during(2.35, (t) => {
+    // Hours of patience in two seconds: sit, dim the laser, lie down, sleep
+    const hurry = t < 0.25 ? 0.4 : cat.idleSeconds < 7.2 ? 6 : cat.idleSeconds < 9.3 ? 1.6 : 0;
     cat.idleSeconds += hurry / FPS;
     point(x, y);
-    look(cat.x + 26, cat.y - 6, 1.32, 1.6);
+    look(cat.x + (mouse.x - cat.x) * 0.35, cat.y - 22, 1.75, 2.6);
+  });
+}
+
+function* leave() {
+  const [x, y] = [mouse.x, mouse.y];
+  const route = path([
+    [0, x, y], [0.16, x, y], [0.24, 310, 1], [0.38, 310, 10], [0.5, 309, 33], [0.6, 308, 24], [0.7, 307, 1], [0.8, 307, 13], [0.98, ...DOOR],
+  ]);
+  const run = cues([
+    [0.2, () => light(DAY)],
+    [0.24, () => say('Bump the top edge twice to hide it', 'move', '#eb8224')],
+    [0.24, () => bumps.push({ x: 310, at: time })],
+    [0.7, () => bumps.push({ x: 307, at: time })],
+  ]);
+  yield* during(1.5, (t) => {
+    run(t);
+    if (t < 0.98) point(...route(t));
+    look(AT_DOOR.x, AT_DOOR.y, AT_DOOR.z, 9);
   });
 }
 
 function* film() {
-  for (const scene of [parade, chase, presses, drag, scroll, purr, tumble, rest]) yield* scene();
+  for (const scene of [arrive, chase, parade, presses, drag, browse, purr, tumble, rest, leave]) {
+    const from = time;
+    yield* scene();
+    window.__scenes = [...(window.__scenes || []), [scene.name, +from.toFixed(2)]];
+  }
 }
 
 // ---- Drawing ----
@@ -333,6 +428,208 @@ function noShadow() {
   g.shadowColor = 'transparent';
   g.shadowBlur = 0;
   g.shadowOffsetY = 0;
+}
+
+const channels = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const blend = (a, b, t) => {
+  const [p, q] = [channels(a), channels(b)];
+  return `#${p.map((v, i) => Math.round(mix(v, q[i], t)).toString(16).padStart(2, '0')).join('')}`;
+};
+const GRID = 28;
+
+/** One soft colour with a pattern of dots, so you can see how fast everything moves. */
+function drawFloor(color) {
+  const dark = channels(color)[0] < 128;
+  const [left, top] = [drawnCam.x - W / 2 / (K * drawnCam.z), drawnCam.y - H / 2 / (K * drawnCam.z)];
+  const [right, bottom] = [2 * drawnCam.x - left, 2 * drawnCam.y - top];
+  g.fillStyle = color;
+  g.fillRect(left, top, right - left, bottom - top);
+  g.fillStyle = blend(color, dark ? '#ffffff' : '#6b4a2f', dark ? 0.12 : 0.11);
+  g.beginPath();
+  for (let y = Math.floor(top / GRID) * GRID; y < bottom + GRID; y += GRID) {
+    for (let x = Math.floor(left / GRID) * GRID; x < right + GRID; x += GRID) {
+      g.moveTo(x + 1.5, y);
+      g.arc(x, y, 1.5, 0, TAU);
+    }
+  }
+  g.fill();
+}
+
+/** The next scene's colour opens like a circle around the pet. */
+function drawFloors() {
+  const t = clamp((time - mood.since) / 0.5, 0, 1);
+  drawFloor(t < 1 ? mood.from : mood.to);
+  if (t === 1) return;
+  g.save();
+  g.beginPath();
+  g.arc(cat.x, cat.y - 30, ease(t) ** 1.3 * 440 / drawnCam.z + 1, 0, TAU);
+  g.clip();
+  drawFloor(mood.to);
+  g.restore();
+}
+const isDark = () => channels(time - mood.since > 0.3 ? mood.to : mood.from)[0] < 128;
+
+function drawPuffs() {
+  for (const p of puffs) {
+    const t = (time - p.at) / 0.4;
+    if (t < 0 || t >= 1) continue;
+    g.fillStyle = '#ffffff';
+    for (let i = 0; i < 9; i++) {
+      const angle = (i / 9) * TAU + 0.3;
+      const far = 26 + 34 * easeOut(t);
+      g.beginPath();
+      g.arc(p.x + Math.cos(angle) * far, p.y + Math.sin(angle) * far * 0.86, (i % 2 ? 6 : 8.5) * (1 - t) ** 0.7, 0, TAU);
+      g.fill();
+    }
+  }
+}
+
+/** Little lines where the pointer bumps into the top of the screen. */
+function drawBumps() {
+  g.lineCap = 'round';
+  for (const b of bumps) {
+    const t = (time - b.at) / 0.34;
+    if (t < 0 || t >= 1) continue;
+    g.strokeStyle = '#eb8224';
+    g.lineWidth = 3.2 * (1 - t) + 0.3;
+    g.beginPath();
+    for (const angle of [0.32, 0.95, 1.57, 2.19, 2.82]) {
+      const [near, far] = [14 + 12 * easeOut(t), 22 + 20 * easeOut(t)];
+      g.moveTo(b.x + Math.cos(angle) * near, Math.sin(angle) * near);
+      g.lineTo(b.x + Math.cos(angle) * far, Math.sin(angle) * far);
+    }
+    g.stroke();
+  }
+}
+
+// ---- A web page to read ----
+const PAGE = { w: 316, h: 164, top: 20, left: -144, gap: 106 };
+const FACTS = [
+  { title: 'Cat facts', tint: '#ffe0c7', draw: drawFish, lines: ['Cats nap up to 16 hours a day.', 'The rest goes into chasing', 'little red dots.'], link: 'Why they love boxes' },
+  { title: 'Bear facts', tint: '#d8efdc', draw: drawCookie, lines: ['A bear can smell a snack from', 'miles away. Better hide', 'your cookies.'], link: 'Show me the cookies' },
+  { title: 'Bunny facts', tint: '#ffdde9', draw: drawCarrot, lines: ['Happy bunnies jump and twist', 'in the air. That is called', 'a binky.'], link: 'See a binky' },
+  { title: 'Puppy facts', tint: '#d9e8ff', draw: drawBone, lines: ['Puppies dream too. Watch', 'their paws twitch while', 'they sleep.'], link: 'Aww, more please' },
+];
+const pageItems = FACTS.flatMap(({ title, lines, link }, i) => [
+  { kind: 'title', text: title, y: 22 + i * PAGE.gap, font: `700 13px ${FONT}`, color: '#1f2430' },
+  ...lines.map((text, n) => ({ kind: 'text', text, y: 41 + n * 13 + i * PAGE.gap, font: `500 9.6px ${FONT}`, color: '#565d6d' })),
+  { kind: 'link', text: link, y: 84 + i * PAGE.gap, font: `600 9.6px ${FONT}`, color: '#2563eb' },
+]);
+
+const pageY = (item) => page.y - PAGE.h / 2 + PAGE.top + item.y - page.scroll;
+function pageSpot(kind, n) {
+  const item = pageItems.filter((other) => other.kind === kind)[n];
+  return { x: page.x + PAGE.left, y: pageY(item) };
+}
+
+/** What Windows would show at the pointer. */
+function pageShape() {
+  if (page.shown < 0.9) return 'arrow';
+  for (const item of pageItems) {
+    g.font = item.font;
+    const over = mouse.x - (page.x + PAGE.left);
+    if (Math.abs(mouse.y - pageY(item)) < 6.5 && over > -3 && over < g.measureText(item.text).width + 3) return item.kind === 'link' ? 'link' : 'text';
+  }
+  return 'arrow';
+}
+
+function drawPage() {
+  if (page.shown < 0.02) return;
+  const { w, h, top } = PAGE;
+  g.save();
+  g.translate(page.x, page.y);
+  g.scale(page.shown, page.shown);
+  g.translate(-w / 2, -h / 2);
+  softShadow(0.16, 14, 6);
+  g.fillStyle = '#ffffff';
+  rounded(0, 0, w, h, 10);
+  g.fill();
+  noShadow();
+  g.clip();
+  g.fillStyle = '#eceef4';
+  g.fillRect(0, 0, w, top);
+  ['#ff6b61', '#ffc043', '#35c759'].forEach((color, i) => {
+    g.fillStyle = color;
+    g.beginPath();
+    g.arc(12 + i * 11, top / 2, 3.2, 0, TAU);
+    g.fill();
+  });
+  g.fillStyle = '#ffffff';
+  rounded(52, 5, w - 66, top - 10, 5);
+  g.fill();
+  g.beginPath();
+  g.rect(0, top, w, h - top);
+  g.clip();
+  g.textBaseline = 'middle';
+  FACTS.forEach(({ tint, draw }, i) => {
+    const y = top + 12 + i * PAGE.gap - page.scroll;
+    g.fillStyle = tint;
+    rounded(w - 124, y, 106, 84, 8);
+    g.fill();
+    draw(w - 71, y + 42, 2.1);
+  });
+  for (const item of pageItems) {
+    const [x, y] = [w / 2 + PAGE.left, top + item.y - page.scroll];
+    if (y < top - 10 || y > h + 10) continue;
+    g.font = item.font;
+    g.fillStyle = item.color;
+    g.fillText(item.text, x, y);
+    if (item.kind === 'link') g.fillRect(x, y + 5.2, g.measureText(item.text).width, 0.9);
+  }
+  const bar = (h - top - 8) * 0.36;
+  g.fillStyle = '#cfd4e0';
+  rounded(w - 8, top + 4 + (page.scroll / (PAGE.gap * 3)) * (h - top - 8 - bar), 4, bar, 2);
+  g.fill();
+  g.restore();
+}
+
+function drawCookie(x, y, s) {
+  g.fillStyle = '#d9995a';
+  g.beginPath();
+  g.arc(x, y, 9.5 * s, 0, TAU);
+  g.fill();
+  g.fillStyle = '#6b3f22';
+  for (const [cx, cy] of [[-4, -3], [2.5, -5], [5, 1.5], [-1, 1.5], [-4.5, 4.5], [2, 6]]) {
+    g.beginPath();
+    g.arc(x + cx * s, y + cy * s, 1.5 * s, 0, TAU);
+    g.fill();
+  }
+}
+
+function drawCarrot(x, y, s) {
+  g.save();
+  g.translate(x, y);
+  g.rotate(0.6);
+  g.scale(s, s);
+  g.fillStyle = '#5fb760';
+  for (const turn of [-0.5, 0, 0.5]) {
+    g.beginPath();
+    g.ellipse(turn * 5, -11, 1.9, 5, turn, 0, TAU);
+    g.fill();
+  }
+  g.fillStyle = '#ff8a3c';
+  g.beginPath();
+  g.moveTo(-5, -6);
+  g.quadraticCurveTo(0, -9.5, 5, -6);
+  g.quadraticCurveTo(3.5, 5, 0, 11);
+  g.quadraticCurveTo(-3.5, 5, -5, -6);
+  g.fill();
+  g.restore();
+}
+
+function drawBone(x, y, s) {
+  g.save();
+  g.translate(x, y);
+  g.rotate(-0.5);
+  g.scale(s, s);
+  g.fillStyle = '#fffaf0';
+  g.fillRect(-7, -2.4, 14, 4.8);
+  for (const [bx, by] of [[-8, -3], [-8, 3], [8, -3], [8, 3]]) {
+    g.beginPath();
+    g.arc(bx, by, 3.7, 0, TAU);
+    g.fill();
+  }
+  g.restore();
 }
 
 function drawKey() {
@@ -546,12 +843,25 @@ function drawMouseIcon(x, y, kind, accent) {
   g.restore();
 }
 
+function drawPawIcon(x, y, _, accent) {
+  g.fillStyle = accent;
+  for (const [px, py, rx, ry] of [[0, 5, 7.4, 6], [-9.4, -2, 2.9, 3.8], [-3.6, -7.4, 3, 4], [3.6, -7.4, 3, 4], [9.4, -2, 2.9, 3.8]]) {
+    g.beginPath();
+    g.ellipse(x + px, y + py, rx, ry, 0, 0, TAU);
+    g.fill();
+  }
+}
+
 function drawCaption() {
   if (!caption.now) return;
   const t = caption.before ? time - caption.since : 9; // the very first caption is simply there
   const quick = caption.now.dot >= 0;
   g.save();
   g.scale(W / 1280, W / 1280); // captions are laid out on a 1280 x 720 picture
+  g.save();
+  g.translate(640, 662);
+  g.scale(1.24, 1.24);
+  g.translate(-640, -662);
   g.font = `700 23px ${FONT}`;
   const widthOf = (c) => (c ? g.measureText(c.text).width + (c.icon === 'dot' ? 58 : 74) : 0);
   const wide = widthOf(caption.now);
@@ -579,7 +889,7 @@ function drawCaption() {
     g.arc(x + 25, y + h / 2, 6.5, 0, TAU);
     g.fill();
   } else {
-    drawMouseIcon(x + 31, y + h / 2, caption.now.icon, caption.now.accent);
+    (caption.now.icon === 'paw' ? drawPawIcon : drawMouseIcon)(x + 31, y + h / 2, caption.now.icon, caption.now.accent);
   }
   g.fillStyle = '#18181b';
   g.textBaseline = 'middle';
@@ -588,27 +898,33 @@ function drawCaption() {
   if (caption.now.dot >= 0) {
     PARADE.forEach((_, i) => {
       const on = i === caption.now.dot;
-      g.fillStyle = on ? '#eb8224' : '#d9d9dc';
+      g.fillStyle = on ? '#eb8224' : 'rgba(60, 45, 35, 0.2)';
       g.beginPath();
       g.arc(640 + (i - (PARADE.length - 1) / 2) * 15, 699, on ? 4.6 : 2.8, 0, TAU);
       g.fill();
     });
   }
+  g.restore();
   g.textAlign = 'right';
-  g.font = `700 16px ${FONT}`;
-  g.fillStyle = '#a1a1a8';
+  g.textBaseline = 'middle';
+  g.font = `700 17px ${FONT}`;
+  g.fillStyle = isDark() ? 'rgba(255, 255, 255, 0.45)' : 'rgba(60, 45, 35, 0.42)';
   g.fillText('Cursor Paws', 1252, 694);
   g.restore();
 }
 
 function settleProps() {
-  for (const prop of [key, file, folder]) {
+  for (const prop of [key, file, folder, page]) {
     // Pop in with a little overshoot, shrink away quickly
     prop.pop = clamp((prop.pop ?? 0) + (prop.target ? 3.6 : -7) / FPS, 0, 1);
     prop.shown = prop.target ? pop(prop.pop) : ease(prop.pop);
   }
   key.down *= Math.exp(-7 / FPS);
   folder.open += (folder.openTo - folder.open) * approach(14);
+  page.scroll += (page.scrollTo - page.scroll) * approach(13);
+  const beat = clamp((time - star.since) / 0.22, 0, 1);
+  const size = 1.45 * (1 + Math.sin(beat * Math.PI) * 0.09);
+  if (Math.abs(size - star.size) > 1e-4) send('tray-set-scale', (star.size = size));
   // The held picture swings like a sheet of paper
   const vx = (file.x - file.lastX) * FPS;
   file.lastX = file.x;
@@ -619,17 +935,21 @@ function settleProps() {
 
 function drawFrame() {
   g.setTransform(1, 0, 0, 1, 0, 0);
-  g.fillStyle = '#ffffff';
-  g.fillRect(0, 0, W, H);
   const s = K * drawnCam.z;
   g.setTransform(s, 0, 0, s, W / 2 - drawnCam.x * s, H / 2 - drawnCam.y * s);
+  drawFloors();
+  drawPage();
   drawKey();
   drawRipples();
   drawFolderBack();
   drawFile();
   drawFolderFront();
+  drawBumps();
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.drawImage(overlay, 0, 0);
+  g.setTransform(s, 0, 0, s, W / 2 - drawnCam.x * s, H / 2 - drawnCam.y * s);
+  drawPuffs();
+  g.setTransform(1, 0, 0, 1, 0, 0);
   drawCaption();
 }
 
@@ -705,7 +1025,7 @@ for (const mark of film()) {
 }
 if (video) await video.flush();
 document.title = `done ${time.toFixed(2)}s`;
-if (MODE !== 'still') await post('/done', JSON.stringify({ pieces: Math.ceil(index / (MODE === 'frames' ? EVERY : 1)) }));
+if (MODE !== 'still') await post('/done', JSON.stringify({ pieces: Math.ceil(index / (MODE === 'frames' ? EVERY : 1)), scenes: window.__scenes }));
 </script>
 </body>
 </html>

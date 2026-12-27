@@ -30,13 +30,21 @@ BROWSERS = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ]
-# Lets the stage place the pet, swap its coat without a meow, and arm the two-step shake.
-# Only added to the copy that is served here; the app itself is untouched.
+# Lets the stage swap the pet's coat without a meow, arm the two-step shake, and move everything back into view between
+# two scenes. Only added to the copy that is served here; the app itself is untouched.
 HANDLE = b"""
 window.__demo = {
   cat, pointer, report,
+  hidden: () => catHideState === 'hidden',
   setSkin(id) { skin = normalizeSkin(getSkin(id)); },
   armShake() { fallPrimeAt = performance.now() - 1000; },
+  shift(dx, dy) {
+    for (const p of [cat, pointer, noticed, hand, ...hand.streak]) { p.x += dx; p.y += dy; }
+    report.fromX += dx;
+    report.fromY += dy;
+    shakeHistory.length = 0;
+    strokes = createStrokes();
+  },
 };
 """
 
@@ -45,7 +53,7 @@ class Take:
     """Everything one run of the stage sends back."""
 
     def __init__(self):
-        self.pieces, self.config, self.error = {}, None, None
+        self.pieces, self.config, self.error, self.scenes = {}, None, None, []
         self.finished = threading.Event()
 
     @property
@@ -94,6 +102,7 @@ def make_handler(take):
             elif url.path == "/done":
                 result = json.loads(body)
                 take.error = result.get("error")
+                take.scenes = result.get("scenes", [])
                 if not take.error and len(take.pieces) != result["pieces"]:
                     take.error = f"{result['pieces']} frames were drawn but {len(take.pieces)} arrived"
                 take.finished.set()
