@@ -6,7 +6,8 @@
 // - Optional white die-cut sticker outline + crisp reaction FX
 
 import { buildSkeleton } from './skeleton.js';
-import { along3, clamp, cross3, dot3, lerp, lerp3, project, smoothstep, unit3, wrapAngle } from './math3d.js';
+import { lightenHex, mixHex } from './skins.js';
+import { along3, clamp, cross3, dot3, lerp, lerp3, project, smoothstep, unit3, vec3, wrapAngle } from './math3d.js';
 
 function drawCapsule(ctx, x1, y1, r1, x2, y2, r2, fillStyle) {
   const dx = x2 - x1;
@@ -161,15 +162,18 @@ function tracePlushHeadPath(ctx, rx, ry) {
 /**
  * Draws an organic curved ear (sculpted soft triangle / bunny oval / bear circle / floppy drop).
  */
-function drawEarShape(ctx, ear, earType, s, expand, fillStyle) {
+/** open narrows the shape down to nothing: used for the inside of an ear that turns away. */
+function drawEarShape(ctx, ear, earType, s, expand, fillStyle, open = 1) {
   const { b1S, b2S, tipS } = ear;
   const mx = (b1S.x + b2S.x) * 0.5;
   const my = (b1S.y + b2S.y) * 0.5;
 
   if (earType === 'bear') {
-    const r = 4.6 * s + expand;
+    // A thick round disc that turns with the head, so it's slim from the side
+    const { x, y, depth } = ear.faceS;
+    const slim = Math.hypot(4.6 * depth, 3.3 * Math.hypot(x, y)) * s;
     ctx.beginPath();
-    ctx.arc(tipS.x, tipS.y, r, 0, Math.PI * 2);
+    ctx.ellipse(tipS.x, tipS.y, slim + expand, 4.6 * s + expand, Math.atan2(y, x), 0, Math.PI * 2);
     ctx.fillStyle = fillStyle;
     ctx.fill();
     return;
@@ -184,7 +188,7 @@ function drawEarShape(ctx, ear, earType, s, expand, fillStyle) {
     ctx.translate(cx, cy);
     ctx.rotate(ang);
     ctx.beginPath();
-    ctx.ellipse(0, 0, len * 0.56 + expand, 3.6 * s + expand, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 0, len * 0.56 + expand, 3.6 * s * open + expand, 0, 0, Math.PI * 2);
     ctx.fillStyle = fillStyle;
     ctx.fill();
     ctx.restore();
@@ -192,18 +196,24 @@ function drawEarShape(ctx, ear, earType, s, expand, fillStyle) {
   }
 
   if (earType === 'floppy') {
-    const cx = lerp(mx, tipS.x, 0.5);
-    const cy = lerp(my, tipS.y, 0.5);
-    const len = Math.hypot(tipS.x - mx, tipS.y - my);
-    const ang = Math.atan2(tipS.y - my, tipS.x - mx);
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(ang);
-    ctx.beginPath();
-    ctx.ellipse(0, 0, Math.max(4.5 * s, len * 0.55) + expand, 4.4 * s + expand, 0, 0, Math.PI * 2);
-    ctx.fillStyle = fillStyle;
-    ctx.fill();
-    ctx.restore();
+    // A flap that folds over at the top and hangs down: broad from the side, slim from the front
+    const pts = [];
+    const radii = [];
+    const breadth = 5.2 * s; // how far apart b1 and b2 are when seen from the side
+    for (let i = 0; i <= 8; i++) {
+      const u = i / 8;
+      const v = 1 - u;
+      const dx = v * (ear.bendS.x - mx) + u * (tipS.x - ear.bendS.x);
+      const dy = v * (ear.bendS.y - my) + u * (tipS.y - ear.bendS.y);
+      const facing = Math.abs((b2S.x - b1S.x) * dy - (b2S.y - b1S.y) * dx) / ((Math.hypot(dx, dy) || 1) * breadth);
+      const full = lerp(0.42, 1, smoothstep(0, 0.75, u));
+      pts.push({
+        x: v * v * mx + 2 * v * u * ear.bendS.x + u * u * tipS.x,
+        y: v * v * my + 2 * v * u * ear.bendS.y + u * u * tipS.y,
+      });
+      radii.push(full * Math.hypot(4.3 * s * facing, 2.1 * s) + expand);
+    }
+    drawTaperedSpline(ctx, pts, radii, fillStyle);
     return;
   }
 
@@ -214,7 +224,7 @@ function drawEarShape(ctx, ear, earType, s, expand, fillStyle) {
   const hx = (b2S.x - b1S.x) * 0.5;
   const hy = (b2S.y - b1S.y) * 0.5;
   const across = hy * ax - hx * ay;
-  const minHalf = 2.7 * s;
+  const minHalf = Math.max(0.01, 2.7 * s * open);
   const wide = (across < 0 ? -1 : 1) * Math.max(Math.abs(across), minHalf);
   const slant = (hx * ax + hy * ay) * smoothstep(0, minHalf, Math.abs(across));
   const p1x = mx - ax * slant + ay * wide;
@@ -242,7 +252,7 @@ function drawEarShape(ctx, ear, earType, s, expand, fillStyle) {
     ctx.stroke();
   } else {
     ctx.strokeStyle = fillStyle;
-    ctx.lineWidth = 2.0 * s;
+    ctx.lineWidth = 2.0 * s * open;
     ctx.stroke();
   }
 }
@@ -311,43 +321,244 @@ function chestFrame(skel) {
 }
 
 /**
- * A patch of fur on the front of the chest that slides out of sight round the edge as the pet turns away.
- * across and down say how far it reaches from its middle, in radians.
+ * Fills a round patch of fur wrapped on a ball, so it turns with the pet and slides out of sight round the edge.
+ * middle and across are unit vectors: where the patch sits, and which way it is wide. wide and tall say how far
+ * it reaches, in radians. put(x, y) places a point of the unit ball, as seen from the front, on the canvas.
  */
-function drawChestPatch(ctx, skel, bodyR, s, color, across, down) {
-  const { neck, front, side } = chestFrame(skel);
-  const middle = unit3(along3(front, neck, 0.2));
-  const over = cross3(side, middle);
-  const { x, y, depth } = skel.chestS;
+function fillPatch(ctx, middle, across, wide, tall, put) {
+  const over = cross3(across, middle);
   const steps = 48;
   const rim = [];
   for (let i = 0; i < steps; i++) {
     const a = (i / steps) * Math.PI * 2;
-    const reach = 1 / Math.hypot(Math.cos(a) / across, Math.sin(a) / down);
-    let p = along3(skel.chestW, middle, bodyR * Math.cos(reach));
-    p = along3(p, side, bodyR * Math.sin(reach) * Math.cos(a));
-    p = along3(p, over, bodyR * Math.sin(reach) * Math.sin(a));
-    rim.push(project(p, skel.originX, skel.originY, s));
+    const reach = 1 / Math.hypot(Math.cos(a) / wide, Math.sin(a) / tall);
+    let p = along3(vec3(), middle, Math.cos(reach));
+    p = along3(p, across, Math.sin(reach) * Math.cos(a));
+    p = along3(p, over, Math.sin(reach) * Math.sin(a));
+    rim.push(project(p, 0, 0, 1));
   }
-  const inView = (i) => rim[(i + steps) % steps].depth > depth;
+  const inView = (i) => rim[(i + steps) % steps].depth > 0;
   const first = rim.findIndex((_, i) => inView(i) && !inView(i - 1));
   if (first < 0 && !inView(0)) return; // all of it is round the far side
 
+  const lineTo = (x, y) => {
+    const p = put(x, y);
+    ctx.lineTo(p.x, p.y);
+  };
   ctx.beginPath();
   let last = first;
   for (let i = Math.max(first, 0), n = 0; n < steps && inView(i); i++, n++) {
     last = i % steps;
-    ctx.lineTo(rim[last].x, rim[last].y);
+    lineTo(rim[last].x, rim[last].y);
   }
   if (first >= 0) {
-    // Close it along the edge of the chest, the short way round
-    const from = Math.atan2(rim[last].y - y, rim[last].x - x);
-    const to = Math.atan2(rim[first].y - y, rim[first].x - x);
-    ctx.arc(x, y, bodyR * s, from, to, wrapAngle(to - from) < 0);
+    // Close it along the edge of the ball, the short way round
+    const from = Math.atan2(rim[last].y, rim[last].x);
+    const turn = wrapAngle(Math.atan2(rim[first].y, rim[first].x) - from);
+    for (let i = 0; i <= 12; i++) lineTo(Math.cos(from + (turn * i) / 12), Math.sin(from + (turn * i) / 12));
   }
   ctx.closePath();
-  ctx.fillStyle = color;
   ctx.fill();
+}
+
+/**
+ * The torso as a row of balls, close enough together to stand in for its shape. z is towards the viewer.
+ * The neck is a little slimmer than it is drawn, so it doesn't poke through the head of a curled up pet.
+ */
+function torsoBalls(skel, tR, s) {
+  const joints = [[skel.pelvisS, tR], [skel.midS, tR + 0.8], [skel.chestS, tR], [skel.neckS, 6.6]];
+  const balls = [];
+  joints.forEach(([to, toR], i) => {
+    const [from, fromR] = joints[Math.max(0, i - 1)];
+    for (const t of i ? [1 / 3, 2 / 3, 1] : [1]) {
+      balls.push({
+        x: lerp(from.x, to.x, t),
+        y: lerp(from.y, to.y, t),
+        z: lerp(from.depth, to.depth, t) * s,
+        r: lerp(fromR, toR, t) * s,
+      });
+    }
+  });
+  return balls;
+}
+
+/**
+ * Adds the outline of the part of a ball that is nearer to the viewer than the head, both taken as solid.
+ * It grows and shrinks smoothly as the pet turns, so the body never jumps from behind the head to the front.
+ * Returns whether there is such a part.
+ */
+function traceBallOverHead(ctx, ball, head) {
+  const cos = Math.cos(head.angle);
+  const sin = Math.sin(head.angle);
+  const lead = (x, y) => {
+    const dx = x - head.x;
+    const dy = y - head.y;
+    const m = ((dx * cos + dy * sin) / head.rx) ** 2 + ((dy * cos - dx * sin) / head.ry) ** 2;
+    const skull = m < 1 ? Math.sqrt(1 - m) : 3 - 3 * Math.sqrt(m);
+    return ball.z + Math.sqrt(Math.max(0, ball.r ** 2 - (x - ball.x) ** 2 - (y - ball.y) ** 2)) - head.z - head.ry * skull;
+  };
+  const gap = Math.hypot(ball.x - head.x, ball.y - head.y);
+  if (gap > ball.r + head.rx || ball.z + ball.r < head.z) return false;
+
+  // Start from the point where the ball stands out most, then feel outwards for the edge
+  const ux = gap > 0.01 ? (ball.x - head.x) / gap : 0;
+  const uy = gap > 0.01 ? (ball.y - head.y) / gap : 1;
+  let best = 0;
+  let at = null;
+  for (let i = -6; i <= 6; i++) {
+    const t = (i / 6.2) * ball.r;
+    if (Math.abs(gap + t) > head.rx * 1.05) continue;
+    const value = lead(ball.x + ux * t, ball.y + uy * t);
+    if (value > best) {
+      best = value;
+      at = t;
+    }
+  }
+  if (at === null) return false;
+  const x = ball.x + ux * at;
+  const y = ball.y + uy * at;
+  for (let i = 0; i < 32; i++) {
+    const a = (i / 32) * Math.PI * 2;
+    const dx = Math.cos(a);
+    const dy = Math.sin(a);
+    const b = (x - ball.x) * dx + (y - ball.y) * dy;
+    const rim = -b + Math.sqrt(Math.max(0, b * b + ball.r ** 2 - at * at));
+    let near = 0;
+    let far = rim;
+    for (let k = 1; k <= 5; k++) {
+      const t = (rim * k) / 5;
+      if (lead(x + dx * t, y + dy * t) < 0) {
+        far = t;
+        break;
+      }
+      near = t;
+    }
+    for (let k = 0; k < 5 && far > near; k++) {
+      const t = (near + far) / 2;
+      if (lead(x + dx * t, y + dy * t) < 0) far = t;
+      else near = t;
+    }
+    if (i) ctx.lineTo(x + dx * near, y + dy * near);
+    else ctx.moveTo(x + dx * near, y + dy * near);
+  }
+  ctx.closePath();
+  return true;
+}
+
+/**
+ * Places things on the face. They keep their distances while the face is towards the viewer, then slide round the
+ * cheek and out of sight as the head turns, so nothing has to fade out.
+ */
+function faceMap(skel, rx, ry, angle, s) {
+  const FLAT = 0.78; // how close together the features stay, against a true ball
+  const { front, up, side } = skel.headAxes;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+
+  /** The direction out of the head for a spot this far right and up on the face, seen from the front. */
+  const toward = (right, above) => {
+    const r = (right * s) / (rx * FLAT);
+    const u = (above * s) / (ry * FLAT);
+    const f = Math.sqrt(Math.max(0, 1 - r * r - u * u));
+    return unit3(along3(along3(along3(vec3(), front, f), up, u), side, r));
+  };
+  /** Puts a point of the unit ball on the canvas, relative to the head and before the head's own tilt. */
+  const put = (px, py) => {
+    const rho = Math.hypot(px, py);
+    const k = rho > 0.999 ? 1.2 : FLAT + (1 - FLAT) * Math.pow(rho, 16); // past the edge; the clip trims it
+    return { x: (px * cos + py * sin) * rx * k, y: (py * cos - px * sin) * ry * k };
+  };
+  /** The same for a spot on the face. facing is 1 when it points at the viewer and below 0 once it is out of sight. */
+  const at = (right, above) => {
+    const p = project(toward(right, above), 0, 0, 1);
+    const rim = 0.998 / (Math.hypot(p.x, p.y) || 1); // a spot never goes past the edge, only patches do
+    const k = p.depth < 0 ? rim : Math.min(1, rim);
+    const spot = put(p.x * k, p.y * k);
+    return { x: spot.x, y: spot.y, facing: p.depth };
+  };
+  /**
+   * The same for an eye: which is -1 for the left one and 1 for the right. The eye nearest the viewer stays back as
+   * the head turns side on, so there is always room between it and the nose, and slides to the edge after that.
+   */
+  const eye = (which, right, above) => {
+    const spot = at(which * right, above);
+    const ahead = project(front, 0, 0, 1);
+    const near = smoothstep(0.3, 0.8, which * project(side, 0, 0, 1).depth);
+    const back = 2.9 * s * near * (1 - smoothstep(-0.05, 0.7, ahead.depth)) * smoothstep(-0.5, -0.2, ahead.depth);
+    return {
+      x: spot.x - (ahead.x * cos + ahead.y * sin) * back,
+      y: spot.y - (ahead.y * cos - ahead.x * sin) * back,
+      facing: spot.facing,
+    };
+  };
+  /**
+   * The same for the nose and mouth, which stand out from the face: they keep ahead of the eyes as the head turns and
+   * end up on the edge, at the tip of the face, when it is seen from the side.
+   */
+  const snout = (right, above) => {
+    const p = project(toward(right, above), 0, 0, 1);
+    const k = 0.8 + 0.19 * (p.depth < 0 ? 1 : Math.hypot(p.x, p.y) ** 4);
+    return { x: (p.x * cos + p.y * sin) * rx * k, y: (p.y * cos - p.x * sin) * ry * k, facing: p.depth };
+  };
+  /** Fills a patch of fur wrapped on the face; wide and tall as on the face, too. */
+  const patch = (ctx, right, above, wide, tall) => {
+    const middle = toward(right, above);
+    fillPatch(ctx, middle, unit3(cross3(middle, up)), (wide * s) / (rx * FLAT), (tall * s) / (ry * FLAT), put);
+  };
+  /**
+   * Fills a mark running down the face. spotAt(u, edge) says where it is, with u along it and edge 1 or -1 for its
+   * sides, 0 for its middle. Only the stretch the viewer can see is drawn, up to the edge of the head.
+   */
+  const mark = (ctx, spotAt) => {
+    const steps = 12;
+    const facing = (u) => at(...spotAt(u, 0)).facing;
+    let from = null;
+    let to = null;
+    let before = facing(0);
+    if (before > 0) from = to = 0;
+    for (let i = 1; i <= steps; i++) {
+      const now = facing(i / steps);
+      const edge = (i - 1 + before / (before - now)) / steps; // where it goes over the edge, if it does here
+      if (now > 0) {
+        if (from === null) from = edge;
+        to = i / steps;
+      } else if (before > 0) {
+        to = edge;
+      }
+      before = now;
+    }
+    if (from !== null) fillStripe(ctx, (u, side) => at(...spotAt(lerp(from, to, u), side)));
+  };
+  return { at, eye, snout, patch, mark };
+}
+
+/** A line colour for closed eyes that shows on the fur around them. */
+function closedEyeColor(skin) {
+  const n = parseInt(skin.coat.slice(1, 7), 16);
+  const light = (((n >> 16) & 255) * 0.3 + ((n >> 8) & 255) * 0.59 + (n & 255) * 0.11) / 255;
+  return light < 0.28 ? lightenHex(skin.coat, 0.55) : '#241811';
+}
+
+/** A point on the round part of the torso around a joint. */
+const onBody = (joint, r) => (x, y) => ({ x: joint.x + x * r, y: joint.y + y * r });
+
+function drawChestPatch(ctx, skel, bodyR, s, color, wide, tall) {
+  const { neck, front, side } = chestFrame(skel);
+  ctx.fillStyle = color;
+  fillPatch(ctx, unit3(along3(front, neck, 0.2)), side, wide, tall, onBody(skel.chestS, bodyR * s));
+}
+
+/** A coat patch on the back or flank, placed by how far it sits forward, up and to the right. */
+function drawBodyPatch(ctx, skel, joint, r, color, [forward, upward, right], size) {
+  const axis = unit3(along3(skel.midW, skel.pelvisW, -1));
+  const back = along3(skel.backW, skel.midW, -1);
+  const up = unit3(along3(back, axis, -dot3(back, axis)));
+  const middle = unit3(along3(along3(along3(vec3(), axis, forward), up, upward), cross3(axis, up), right));
+  // Shrinks as it turns away, so no thin rim of it is left lying across the body
+  const seen = size * smoothstep(0.05, 0.5, project(middle, 0, 0, 1).depth);
+  if (seen < 0.08) return;
+  ctx.fillStyle = color;
+  fillPatch(ctx, middle, unit3(cross3(middle, up)), seen, seen * 0.85, onBody(joint, r));
 }
 
 function getTailRadii(tailType, s) {
@@ -365,6 +576,31 @@ function getTailRadii(tailType, s) {
   }
   // Sleek cat tail
   return [3.2, 3.0, 2.8, 2.7, 2.5, 2.3, 1.9].map((r) => r * s);
+}
+
+/** A round tail: the bunny's cotton ball or the bear's stub. */
+function drawBallTail(ctx, { x, y, r }, skin, tailType) {
+  const fluffy = tailType === 'puff';
+  const shade = ctx.createRadialGradient(x - r * 0.3, y - r * 0.4, r * 0.1, x, y, r * 1.1);
+  shade.addColorStop(0, fluffy ? skin.coatLight : mixHex(skin.coat, skin.coatLight, 0.6));
+  shade.addColorStop(fluffy ? 0.4 : 0.5, fluffy ? skin.belly : skin.coat);
+  shade.addColorStop(1, skin.coatDark);
+  ctx.beginPath();
+  if (fluffy) {
+    // Seven soft tufts
+    ctx.arc(x, y, r * 0.8, 0, Math.PI * 2);
+    for (let i = 0; i < 7; i++) {
+      const a = (i / 7) * Math.PI * 2 - 0.3;
+      const cx = x + Math.cos(a) * r * 0.5;
+      const cy = y + Math.sin(a) * r * 0.5;
+      ctx.moveTo(cx + r * 0.54, cy);
+      ctx.arc(cx, cy, r * 0.54, 0, Math.PI * 2);
+    }
+  } else {
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+  }
+  ctx.fillStyle = shade;
+  ctx.fill();
 }
 
 /**
@@ -425,16 +661,26 @@ export function renderCat(ctx, pose, skin, options) {
     -(skel.crownS.y - skel.headS.y)
   );
 
+  // A round tail. The bunny's stays at the surface of the rump, where a curled-up pet would sit on it
+  const tR = skin.species === 'bear' ? 9.5 : 8.4;
+  let tailBall = null;
+  if (tailType === 'puff' || tailType === 'stub') {
+    const tip = along3(skel.tailPointsW[skel.tailPointsW.length - 1], skel.pelvisW, -1);
+    const length = Math.hypot(tip.x, tip.y, tip.z) || 1;
+    const reach = tailType === 'puff' ? Math.max(length, (tR + 0.8) * (1 - (pose.tailTuck || 0))) : length;
+    const at = project(along3(skel.pelvisW, tip, reach / length), x, y, s);
+    tailBall = { x: at.x, y: at.y, z: at.depth * s, r: (tailType === 'puff' ? 5.6 : 4.2) * s };
+  }
+
   // ==================== PASS 1: UNIFIED WHITE DIE-CUT STICKER OUTLINE ====================
   if (stickerOutline) {
     const W = '#ffffff';
 
     // Tail spline outline
     const outTailR = tailRadii.map((r) => r + outline);
-    if (tailType === 'puff' || tailType === 'stub') {
-      const tip = skel.tailPointsS[skel.tailPointsS.length - 1];
+    if (tailBall) {
       ctx.beginPath();
-      ctx.arc(tip.x, tip.y, (tailType === 'puff' ? 5.6 : 4.2) * s + outline, 0, Math.PI * 2);
+      ctx.arc(tailBall.x, tailBall.y, tailBall.r + outline, 0, Math.PI * 2);
       ctx.fillStyle = W;
       ctx.fill();
     } else {
@@ -449,7 +695,6 @@ export function renderCat(ctx, pose, skin, options) {
     }
 
     // Plush torso outline
-    const tR = skin.species === 'bear' ? 9.5 : 8.4;
     drawCapsule(ctx, skel.pelvisS.x, skel.pelvisS.y, tR * s + outline, skel.midS.x, skel.midS.y, (tR + 0.8) * s + outline, W);
     drawCapsule(ctx, skel.midS.x, skel.midS.y, (tR + 0.8) * s + outline, skel.chestS.x, skel.chestS.y, tR * s + outline, W);
     drawCapsule(ctx, skel.chestS.x, skel.chestS.y, (tR - 0.5) * s + outline, skel.neckS.x, skel.neckS.y, 7.6 * s + outline, W);
@@ -469,7 +714,7 @@ export function renderCat(ctx, pose, skin, options) {
 
     // Santa hat sticker outline
     if (skin.accessory === 'santa') {
-      drawSantaHat(ctx, skel, s, headAngle, outline, true);
+      drawHatPieces(ctx, santaHat(skel, s), s, outline);
     }
   }
 
@@ -479,62 +724,70 @@ export function renderCat(ctx, pose, skin, options) {
   // 1. Tail (single continuous smooth spline!)
   const tailAvgDepth =
     skel.tailPointsS.reduce((acc, p) => acc + p.depth, 0) / skel.tailPointsS.length;
-  drawList.push({
-    depth: tailAvgDepth,
-    draw: () => {
-      if (tailType === 'puff' || tailType === 'stub') {
-        const tip = skel.tailPointsS[skel.tailPointsS.length - 1];
+  const torsoDepth = (skel.pelvisS.depth + skel.midS.depth + skel.chestS.depth) / 3;
+  if (tailBall) {
+    // Drawn behind the body, then again in front of it as far as it stands out from the rump
+    const rump = { x: skel.pelvisS.x, y: skel.pelvisS.y, z: skel.pelvisS.depth * s, rx: tR * s, ry: tR * s, angle: 0 };
+    drawList.push({ depth: Math.min(tailAvgDepth, torsoDepth - 0.01), draw: () => drawBallTail(ctx, tailBall, skin, tailType) });
+    drawList.push({
+      depth: Math.max(tailAvgDepth, torsoDepth + 0.01),
+      draw: () => {
         ctx.beginPath();
-        ctx.arc(tip.x, tip.y, (tailType === 'puff' ? 5.6 : 4.2) * s, 0, Math.PI * 2);
-        ctx.fillStyle = tailType === 'puff' ? skin.belly : skin.coatDark;
-        ctx.fill();
-        return;
-      }
+        if (!traceBallOverHead(ctx, { ...tailBall, r: tailBall.r * 1.08 }, rump)) return;
+        ctx.save();
+        ctx.clip();
+        drawBallTail(ctx, tailBall, skin, tailType);
+        ctx.restore();
+      },
+    });
+  } else {
+    drawList.push({
+      depth: tailAvgDepth,
+      draw: () => {
+        let baseCol = skin.coat;
+        let tipCol = null;
+        let tipStart = 0.78;
+        let rings = null;
+        if (skin.pattern === 'siamese') baseCol = skin.stripe;
+        if (skin.pattern === 'fox') {
+          tipCol = skin.belly;
+          tipStart = 0.56;
+        }
+        if (skin.pattern === 'spotted') baseCol = skin.stripe;
+        if (skin.pattern === 'calico') {
+          baseCol = skin.stripe;
+          tipCol = skin.patchDark;
+        }
+        if (skin.pattern === 'tuxedo') tipCol = skin.belly;
 
-      let baseCol = skin.coat;
-      let tipCol = null;
-      let tipStart = 0.78;
-      let rings = null;
-      if (skin.pattern === 'siamese') baseCol = skin.stripe;
-      if (skin.pattern === 'fox') {
-        tipCol = skin.belly;
-        tipStart = 0.56;
-      }
-      if (skin.pattern === 'spotted') baseCol = skin.stripe;
-      if (skin.pattern === 'calico') {
-        baseCol = skin.stripe;
-        tipCol = skin.patchDark;
-      }
-      if (skin.pattern === 'tuxedo') tipCol = skin.belly;
+        if (skin.pattern === 'tabby' && skin.stripe) {
+          tipCol = skin.stripe;
+          tipStart = 0.9;
+          rings = {
+            color: skin.coatDark,
+            marks: [
+              { at: 0.54, width: 1.4 * s },
+              { at: 0.71, width: 1.7 * s },
+            ],
+          };
+        }
 
-      if (skin.pattern === 'tabby' && skin.stripe) {
-        tipCol = skin.stripe;
-        tipStart = 0.9;
-        rings = {
-          color: skin.coatDark,
-          marks: [
-            { at: 0.54, width: 1.4 * s },
-            { at: 0.71, width: 1.7 * s },
-          ],
-        };
-      }
-
-      drawTaperedSpline(ctx, skel.tailPointsS, tailRadii, baseCol, tipCol, tipStart, rings);
-    },
-  });
+        drawTaperedSpline(ctx, skel.tailPointsS, tailRadii, baseCol, tipCol, tipStart, rings);
+      },
+    });
+  }
 
   // 2. Legs (soft depth shading on far legs, ZERO harsh outline seams!)
   for (const k of ['BL', 'BR', 'FL', 'FR']) {
     const lg = skel.legs[k];
     const legDepth = (lg.hipS.depth + lg.kneeS.depth + lg.pawS.depth) / 3;
-    const isFar = lg.hipS.depth < skel.midS.depth - 1.2;
+    const far = smoothstep(-0.4, -2, lg.hipS.depth - skel.midS.depth);
 
     drawList.push({
       depth: legDepth,
       draw: () => {
-        let col = isFar ? skin.coatDark : skin.coat;
+        let col = mixHex(skin.coat, skin.coatDark, far);
         if (skin.pattern === 'calico' && (k === 'FL' || k === 'BR')) col = skin.stripe;
-        if (skin.pattern === 'fox') col = isFar ? skin.coatDark : skin.coat;
 
         drawCapsule(ctx, lg.hipS.x, lg.hipS.y, legRTop, lg.kneeS.x, lg.kneeS.y, legRMid, col);
         drawCapsule(ctx, lg.kneeS.x, lg.kneeS.y, legRMid, lg.pawS.x, lg.pawS.y, legRPaw, col);
@@ -553,11 +806,15 @@ export function renderCat(ctx, pose, skin, options) {
           );
         }
 
-        // Subtle soft shadow under far paw/leg for depth clarity on solid black coats
-        if (!isFar && skin.pattern === 'solid') {
+        // Soft shine on the near paws, so they stand out on a plain coat
+        if (far < 1 && skin.pattern === 'solid') {
+          const { x: px, y: py } = lg.pawS;
+          const shine = ctx.createRadialGradient(px - legRPaw * 0.2, py - legRPaw * 0.4, 0, px, py, legRPaw);
+          shine.addColorStop(0, `rgba(255, 255, 255, ${(0.13 * (1 - far)).toFixed(3)})`);
+          shine.addColorStop(1, 'rgba(255, 255, 255, 0)');
           ctx.beginPath();
-          ctx.arc(lg.pawS.x, lg.pawS.y - 0.8 * s, legRPaw * 0.45, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(255,255,255,0.06)';
+          ctx.arc(px, py, legRPaw, 0, Math.PI * 2);
+          ctx.fillStyle = shine;
           ctx.fill();
         }
       },
@@ -565,58 +822,73 @@ export function renderCat(ctx, pose, skin, options) {
   }
 
   // 3. Plush Torso + Coat Patterns + Collar/Bowtie
-  const headDepth = skel.headS.depth + 0.5;
-  const torsoDepth = (skel.pelvisS.depth + skel.midS.depth + skel.chestS.depth) / 3;
+  // The head always goes over the torso; the part of the torso that is really nearer is drawn over it again below
+  const headDepth = Math.max(skel.headS.depth + 0.5, torsoDepth + 0.02);
+  const drawTorso = () => {
+    // Soft vertical 3D body gradient
+    const bodyGrad = ctx.createLinearGradient(
+      skel.midS.x,
+      skel.midS.y - 12 * s,
+      skel.midS.x,
+      skel.midS.y + 12 * s
+    );
+    bodyGrad.addColorStop(0, skin.coatLight);
+    bodyGrad.addColorStop(0.45, skin.coat);
+    bodyGrad.addColorStop(1, skin.coatDark);
+
+    drawCapsule(ctx, skel.pelvisS.x, skel.pelvisS.y, tR * s, skel.midS.x, skel.midS.y, (tR + 0.8) * s, bodyGrad);
+    drawCapsule(ctx, skel.midS.x, skel.midS.y, (tR + 0.8) * s, skel.chestS.x, skel.chestS.y, tR * s, bodyGrad);
+    drawCapsule(ctx, skel.chestS.x, skel.chestS.y, (tR - 0.5) * s, skel.neckS.x, skel.neckS.y, 7.6 * s, bodyGrad);
+
+    // Pattern markings
+    if (skin.pattern === 'tabby' && skin.stripe) {
+      drawBackStripes(ctx, skel, tR, s, skin.stripe);
+    } else if (skin.pattern === 'tuxedo' || skin.pattern === 'fox') {
+      // Fluffy cream/white chest bib & belly
+      drawChestPatch(ctx, skel, tR, s, skin.belly, 1.5, 1.05);
+    } else if (skin.pattern === 'calico') {
+      const dark = skin.patchDark || '#5a3d2b';
+      // On the hips, where they show however the pet sits, and the other colour higher up each side
+      drawBodyPatch(ctx, skel, skel.midS, (tR + 0.8) * s, dark, [0.2, 0.75, -0.6], 0.5);
+      drawBodyPatch(ctx, skel, skel.midS, (tR + 0.8) * s, skin.stripe, [0.2, 0.75, 0.6], 0.5);
+      drawBodyPatch(ctx, skel, skel.pelvisS, tR * s, skin.stripe, [0.1, 0.05, -1], 0.9);
+      drawBodyPatch(ctx, skel, skel.pelvisS, tR * s, dark, [0.1, 0.05, 1], 0.85);
+    } else if (skin.pattern === 'spotted' && skin.stripe) {
+      drawBodyPatch(ctx, skel, skel.pelvisS, tR * s, skin.stripe, [0.1, 0.05, -1], 0.9);
+      drawBodyPatch(ctx, skel, skel.pelvisS, tR * s, skin.stripe, [0.1, 0.05, 1], 0.9);
+    } else if (skin.species === 'bear') {
+      // Cozy teddy tummy patch
+      ctx.globalAlpha = 0.45;
+      drawChestPatch(ctx, skel, tR, s, skin.belly, 0.75, 0.75);
+      ctx.globalAlpha = 1;
+    }
+
+    if (skin.accessory === 'bowtie' || skin.accessory === 'bell' || skin.accessory === 'collar') {
+      drawCollar(ctx, skel, skin, s);
+    }
+  };
+  drawList.push({ depth: torsoDepth, draw: drawTorso });
+
+  // While the face is towards the viewer the head stays in front of everything
+  const faceLead = 12 * s * smoothstep(-0.25, 0.4, skel.faceTowardCam);
+  const headBall = { x: skel.headS.x, y: skel.headS.y, z: skel.headS.depth * s + faceLead, rx: headRx, ry: headRy, angle: headAngle };
+  const balls = torsoBalls(skel, tR, s);
   drawList.push({
-    depth: torsoDepth,
+    depth: headDepth + 0.005,
     draw: () => {
-      const tR = skin.species === 'bear' ? 9.5 : 8.4;
-
-      // Soft vertical 3D body gradient
-      const bodyGrad = ctx.createLinearGradient(
-        skel.midS.x,
-        skel.midS.y - 12 * s,
-        skel.midS.x,
-        skel.midS.y + 12 * s
-      );
-      bodyGrad.addColorStop(0, skin.coatLight);
-      bodyGrad.addColorStop(0.45, skin.coat);
-      bodyGrad.addColorStop(1, skin.coatDark);
-
-      drawCapsule(ctx, skel.pelvisS.x, skel.pelvisS.y, tR * s, skel.midS.x, skel.midS.y, (tR + 0.8) * s, bodyGrad);
-      drawCapsule(ctx, skel.midS.x, skel.midS.y, (tR + 0.8) * s, skel.chestS.x, skel.chestS.y, tR * s, bodyGrad);
-      drawCapsule(ctx, skel.chestS.x, skel.chestS.y, (tR - 0.5) * s, skel.neckS.x, skel.neckS.y, 7.6 * s, bodyGrad);
-
-      // Pattern markings
-      if (skin.pattern === 'tabby' && skin.stripe) {
-        drawBackStripes(ctx, skel, tR, s, skin.stripe);
-      } else if (skin.pattern === 'tuxedo' || skin.pattern === 'fox') {
-        // Fluffy cream/white chest bib & belly
-        drawChestPatch(ctx, skel, tR, s, skin.belly, 1.5, 1.05);
-      } else if (skin.pattern === 'calico') {
-        ctx.beginPath();
-        ctx.ellipse(skel.pelvisS.x + 1.5 * s, skel.pelvisS.y - 2.4 * s, 6.2 * s, 5.0 * s, -0.3, 0, Math.PI * 2);
-        ctx.fillStyle = skin.stripe;
-        ctx.fill();
-        ctx.beginPath();
-        ctx.ellipse(skel.midS.x + 2.2 * s, skel.midS.y - 3.6 * s, 4.6 * s, 3.8 * s, 0.4, 0, Math.PI * 2);
-        ctx.fillStyle = skin.patchDark || '#5a3d2b';
-        ctx.fill();
-      } else if (skin.pattern === 'spotted' && skin.stripe) {
-        ctx.beginPath();
-        ctx.ellipse(skel.pelvisS.x + 1.0 * s, skel.pelvisS.y - 2.5 * s, 6.4 * s, 5.2 * s, -0.25, 0, Math.PI * 2);
-        ctx.fillStyle = skin.stripe;
-        ctx.fill();
-      } else if (skin.species === 'bear') {
-        // Cozy teddy tummy patch
-        ctx.globalAlpha = 0.45;
-        drawChestPatch(ctx, skel, tR, s, skin.belly, 0.75, 0.75);
-        ctx.globalAlpha = 1;
-      }
-
-      if (skin.accessory === 'bowtie' || skin.accessory === 'bell' || skin.accessory === 'collar') {
-        drawCollar(ctx, skel, skin, s);
-      }
+      ctx.beginPath();
+      const parts = balls.filter((ball) => traceBallOverHead(ctx, ball, headBall));
+      if (!parts.length) return;
+      ctx.save();
+      ctx.clip();
+      ctx.translate(headBall.x, headBall.y);
+      ctx.rotate(headAngle);
+      tracePlushHeadPath(ctx, headRx + 0.5 * s, headRy + 0.5 * s);
+      ctx.rotate(-headAngle);
+      ctx.translate(-headBall.x, -headBall.y);
+      ctx.clip();
+      drawTorso();
+      ctx.restore();
     },
   });
   if (skin.accessory === 'bowtie' || skin.accessory === 'bell') {
@@ -630,13 +902,20 @@ export function renderCat(ctx, pose, skin, options) {
   }
 
   // 4. Ears
-  const drawSingleEar = (ear, isLeft) => {
+  const drawSingleEar = (ear, isLeft, open) => {
     let earCol = skin.coat;
     if (skin.pattern === 'siamese') earCol = skin.stripe;
-    else if (skin.pattern === 'spotted') earCol = skin.stripe;
-    else if (skin.pattern === 'calico') earCol = isLeft ? skin.stripe : skin.coat;
+    else if (skin.pattern === 'spotted') earCol = skin.patchDark || skin.stripe;
+    else if (skin.pattern === 'calico') earCol = isLeft ? skin.stripe : skin.patchDark; // each grows out of its own patch
     else if (skin.pattern === 'fox') earCol = skin.coat;
 
+    if (earType === 'bear') {
+      const { x, y } = ear.tipS;
+      earCol = ctx.createRadialGradient(x - 1.2 * s, y - 1.8 * s, 0.5 * s, x, y, 5 * s);
+      earCol.addColorStop(0, mixHex(skin.coat, skin.coatLight, 0.6));
+      earCol.addColorStop(0.5, skin.coat);
+      earCol.addColorStop(1, skin.coatDark);
+    }
     drawEarShape(ctx, ear, earType, s, 0, earCol);
 
     // Fox dark ear tips (clipped cleanly inside the ear apex)
@@ -651,34 +930,95 @@ export function renderCat(ctx, pose, skin, options) {
       drawEarShape(ctx, tipTri, 'cat', s * 0.5, 0, skin.stripe);
     }
 
-    // Soft inner ear
-    if (skel.faceTowardCam > -0.15 && earType !== 'floppy') {
-      if (earType === 'bear') {
-        ctx.beginPath();
-        ctx.arc(ear.tipS.x, ear.tipS.y + 0.5 * s, 2.5 * s, 0, Math.PI * 2);
-        ctx.fillStyle = skin.earInner;
-        ctx.fill();
-      } else {
-        const mx = (ear.b1S.x + ear.b2S.x) * 0.5;
-        const my = (ear.b1S.y + ear.b2S.y) * 0.5;
-        const innerEar = {
-          b1S: { x: lerp(ear.b1S.x, ear.b2S.x, 0.25), y: lerp(ear.b1S.y, ear.b2S.y, 0.25) },
-          b2S: { x: lerp(ear.b1S.x, ear.b2S.x, 0.75), y: lerp(ear.b1S.y, ear.b2S.y, 0.75) },
-          tipS: { x: lerp(mx, ear.tipS.x, 0.68), y: lerp(my, ear.tipS.y, 0.68) },
-        };
-        drawEarShape(ctx, innerEar, earType, s * 0.65, 0, skin.earInner);
-      }
+    if (earType === 'bear') {
+      const { x, y, depth } = ear.faceS;
+      if (depth <= 0) return;
+      ctx.beginPath();
+      const lead = 1.7 * s; // it sits on the front of the disc
+      ctx.ellipse(ear.tipS.x + x * lead, ear.tipS.y + y * lead + 0.3 * s, 2.8 * s * depth, 2.8 * s, Math.atan2(y, x), 0, Math.PI * 2);
+      ctx.fillStyle = skin.earInner;
+      ctx.fill();
+      return;
+    }
+
+    // Soft inner ear, narrowing away as the ear turns its back
+    if (open > 0.02 && earType !== 'floppy') {
+      const mx = (ear.b1S.x + ear.b2S.x) * 0.5;
+      const my = (ear.b1S.y + ear.b2S.y) * 0.5;
+      const from = 0.5 - 0.25 * open;
+      const innerEar = {
+        b1S: { x: lerp(ear.b1S.x, ear.b2S.x, from), y: lerp(ear.b1S.y, ear.b2S.y, from) },
+        b2S: { x: lerp(ear.b1S.x, ear.b2S.x, 1 - from), y: lerp(ear.b1S.y, ear.b2S.y, 1 - from) },
+        tipS: { x: lerp(mx, ear.tipS.x, 0.68), y: lerp(my, ear.tipS.y, 0.68) },
+      };
+      drawEarShape(ctx, innerEar, earType, s * 0.65, 0, skin.earInner, open);
     }
   };
 
-  drawList.push({
-    depth: (skel.earL.b1S.depth + skel.earL.tipS.depth) * 0.5 + (earType === 'floppy' ? 1.8 : -0.3),
-    draw: () => drawSingleEar(skel.earL, true),
-  });
-  drawList.push({
-    depth: (skel.earR.b1S.depth + skel.earR.tipS.depth) * 0.5 + (earType === 'floppy' ? 1.8 : -0.3),
-    draw: () => drawSingleEar(skel.earR, false),
-  });
+  // Every ear is drawn behind the head, then again in front of it, minus the part the skull still hides. That part
+  // shrinks smoothly as the ear turns towards the viewer, so an ear never jumps from behind the head to the front.
+  const hasHat = skin.accessory === 'santa';
+  const [earUp, earOut] =
+    earType === 'bear' || hasHat ? [0.75, 0.66] : earType === 'floppy' ? [0.15, 0.99] : [0.87, 0.49];
+  const [hidden, clear] = earType === 'floppy' ? [-0.35, 0.25] : [-0.05, 0.3];
+  const towardsViewer = (v) => project(v, 0, 0, 1).depth;
+  for (const isLeft of [true, false]) {
+    const ear = isLeft ? skel.earL : skel.earR;
+    const { front, up, side } = skel.headAxes;
+    const out = isLeft ? -1 : 1;
+    const facing = earUp * towardsViewer(up) + earOut * out * towardsViewer(side);
+    const open = smoothstep(0, 0.35, (towardsViewer(front) + 0.45 * out * towardsViewer(side)) / 1.1);
+    const behind = 1 - smoothstep(hidden, clear, facing);
+
+    // Leaves out whatever the body hides
+    const clipToVisible = () => {
+      const z = ((ear.b1S.depth + ear.b2S.depth + ear.tipS.depth) / 3 + (earType === 'floppy' ? 7 : 0)) * s + faceLead;
+      const x = (ear.b1S.x + ear.b2S.x + 2 * ear.tipS.x) / 4;
+      const y = (ear.b1S.y + ear.b2S.y + 2 * ear.tipS.y) / 4;
+      for (const ball of balls) {
+        const behindBy = Math.max(0, z - ball.z);
+        if (behindBy >= ball.r) continue;
+        const r = Math.sqrt(ball.r ** 2 - behindBy ** 2);
+        if (Math.hypot(ball.x - x, ball.y - y) > r + 14 * s) continue;
+        ctx.beginPath();
+        ctx.rect(x - 60 * s, y - 60 * s, 120 * s, 120 * s);
+        ctx.arc(ball.x, ball.y, r, 0, Math.PI * 2);
+        ctx.clip('evenodd');
+      }
+    };
+
+    drawList.push({
+      depth: headDepth - 0.005,
+      draw: () => {
+        ctx.save();
+        clipToVisible();
+        drawSingleEar(ear, isLeft, open);
+        ctx.restore();
+      },
+    });
+    if (behind > 0.98) continue;
+    drawList.push({
+      // The far ear is behind a hat, the near one in front
+      depth: headDepth + 0.01 + (hasHat ? 0.003 * out * towardsViewer(side) : facing * 0.001),
+      draw: () => {
+        ctx.save();
+        clipToVisible();
+        if (behind > 0.02) {
+          ctx.beginPath();
+          ctx.rect(skel.headS.x - 60 * s, skel.headS.y - 60 * s, 120 * s, 120 * s);
+          ctx.ellipse(skel.headS.x, skel.headS.y, headRx * behind, headRy * behind, headAngle, 0, Math.PI * 2);
+          ctx.clip('evenodd');
+        }
+        drawSingleEar(ear, isLeft, open);
+        ctx.restore();
+      },
+    });
+  }
+
+  if (hasHat) {
+    const head = { ...headBall, z: skel.headS.depth * s };
+    drawList.push({ depth: headDepth + 0.01, draw: () => drawSantaHat(ctx, skel, s, head) });
+  }
 
   // 5. Kawaii Plush Head + Clipped Facial Markings + Perspective-Foreshortened Eyes + Accessories
   drawList.push({
@@ -702,107 +1042,78 @@ export function renderCat(ctx, pose, skin, options) {
       ctx.save();
       tracePlushHeadPath(ctx, headRx, headRy);
       ctx.clip();
+      // A patch on the skull, placed by how far it sits towards the face, the crown and the right ear
+      const drawHeadPatch = (color, [forward, upward, right], wide, tall) => {
+        const { front, up, side } = skel.headAxes;
+        const middle = unit3(along3(along3(along3(vec3(), front, forward), up, upward), side, right));
+        const cos = Math.cos(headAngle);
+        const sin = Math.sin(headAngle);
+        ctx.fillStyle = color;
+        fillPatch(ctx, middle, unit3(cross3(middle, up)), wide, tall, (px, py) => {
+          const edge = Math.hypot(px, py) > 0.999 ? 1.2 : 1; // past the cheeks; the clip trims it
+          return { x: (px * cos + py * sin) * headRx * edge, y: (py * cos - px * sin) * headRy * edge };
+        });
+      };
 
       if (skin.pattern === 'calico') {
-        ctx.beginPath();
-        ctx.ellipse(-5.8 * s, -5.0 * s, 7.6 * s, 6.4 * s, 0.25, 0, Math.PI * 2);
-        ctx.fillStyle = skin.stripe;
-        ctx.fill();
-        ctx.beginPath();
-        ctx.ellipse(6.5 * s, -4.8 * s, 6.2 * s, 5.4 * s, -0.2, 0, Math.PI * 2);
-        ctx.fillStyle = skin.patchDark || '#5a3d2b';
-        ctx.fill();
+        drawHeadPatch(skin.stripe, [0.02, 0.72, -0.7], 0.76, 1.12);
+        drawHeadPatch(skin.patchDark || '#5a3d2b', [-0.08, 0.72, 0.7], 0.72, 1.02);
       } else if (skin.pattern === 'spotted' && skin.stripe) {
-        ctx.beginPath();
-        ctx.ellipse(4.8 * s, -1.2 * s, 5.6 * s, 5.4 * s, 0.2, 0, Math.PI * 2);
-        ctx.fillStyle = skin.stripe;
-        ctx.fill();
+        drawHeadPatch(skin.stripe, [0.75, 0.22, -0.6], 0.5, 0.6);
       } else if (skin.pattern === 'fox') {
-        ctx.beginPath();
-        ctx.ellipse(0, 6.2 * s, headRx * 1.05, 6.2 * s, 0, 0, Math.PI * 2);
+        // White chin and cheeks, which end behind the jaw
+        drawHeadPatch(skin.belly, [0.6, -0.8, 0], 1.36, 1.0);
+      }
+
+      const face = faceMap(skel, headRx, headRy, headAngle, s);
+      if (skin.pattern === 'siamese') {
+        // Dark round the nose, softening out towards the eyes
+        const middle = face.at(0, -3.2);
+        const mask = ctx.createRadialGradient(middle.x, middle.y, 0, middle.x, middle.y, 5.8 * s);
+        mask.addColorStop(0.72, skin.stripe);
+        mask.addColorStop(1, `${skin.stripe}00`);
+        ctx.fillStyle = mask;
+        face.patch(ctx, 0, -3.2, 5.8, 5.4);
+      } else if (skin.pattern === 'tuxedo') {
         ctx.fillStyle = skin.belly;
-        ctx.fill();
+        face.patch(ctx, 0, -4.4, 5.4, 3.8);
+        face.mark(ctx, (u, edge) => [edge * 2.3 * u, lerp(4.2, -3.4, u)]);
+      } else if (skin.species === 'bear' || skin.pattern === 'fox') {
+        ctx.fillStyle = skin.belly;
+        face.patch(ctx, 0, -4.4, 5.0, 3.6);
+      } else if (skin.pattern === 'tabby' && skin.stripe) {
+        // Three slim marks on the forehead, pointed at both ends like the ones on the back
+        ctx.fillStyle = skin.stripe;
+        for (const lane of [-1, 0, 1]) {
+          const long = lane ? 1.9 : 2.5;
+          face.mark(ctx, (u, edge) => {
+            const f = u * 2 - 1;
+            return [lane * (2.5 - f * 0.35) + edge * 0.62 * stripeHalfWidth(f), 4.5 - Math.abs(lane) * 0.3 - f * long];
+          });
+        }
       }
       ctx.restore();
-      ctx.restore();
 
-      // Front face features — STRICTLY CLIPPED inside the plush head contour so eyes NEVER pop outside!
-      const isDizzy = pose.eyeMood === 'dizzy';
-      if (skel.faceTowardCam > (isDizzy ? -0.45 : -0.28)) {
-        const faceAlpha = isDizzy
-          ? clamp((skel.faceTowardCam + 0.45) / 0.25, 0.75, 1)
-          : clamp((skel.faceTowardCam + 0.28) / 0.34, 0, 1);
+      // Eyes, nose and mouth, clipped just inside the head
+      if (skel.faceTowardCam > -0.45) {
         ctx.save();
-        ctx.translate(skel.headS.x, skel.headS.y);
-        ctx.rotate(headAngle);
-        tracePlushHeadPath(ctx, headRx * 0.96, headRy * 0.96);
+        tracePlushHeadPath(ctx, headRx * 0.97, headRy * 0.97);
         ctx.clip();
-        ctx.rotate(-headAngle);
-        ctx.translate(-skel.headS.x, -skel.headS.y);
-        ctx.globalAlpha = faceAlpha;
 
-        // Species face masks / muzzles
-        if (skin.pattern === 'siamese') {
-          ctx.beginPath();
-          ctx.ellipse(skel.noseS.x, skel.noseS.y - 1.5 * s, 7.6 * s, 5.8 * s, 0, 0, Math.PI * 2);
-          ctx.fillStyle = skin.stripe;
-          ctx.fill();
-        } else if (skin.pattern === 'tuxedo') {
-          ctx.beginPath();
-          ctx.ellipse(skel.noseS.x, skel.noseS.y + 0.9 * s, 5.4 * s, 3.8 * s, 0, 0, Math.PI * 2);
-          ctx.fillStyle = skin.belly;
-          ctx.fill();
-          ctx.beginPath();
-          ctx.moveTo(skel.noseS.x - 2.1 * s, skel.noseS.y - 0.4 * s);
-          ctx.lineTo(skel.foreheadS.x, skel.foreheadS.y + 1.0 * s);
-          ctx.lineTo(skel.noseS.x + 2.1 * s, skel.noseS.y - 0.4 * s);
-          ctx.closePath();
-          ctx.fillStyle = skin.belly;
-          ctx.fill();
-        } else if (skin.species === 'bear' || skin.pattern === 'fox') {
-          ctx.beginPath();
-          ctx.ellipse(skel.noseS.x, skel.noseS.y + 0.8 * s, 5.0 * s, 3.6 * s, 0, 0, Math.PI * 2);
-          ctx.fillStyle = skin.belly;
-          ctx.fill();
-        }
-
-        // Tabby soft forehead stripes
-        if (skin.pattern === 'tabby' && skin.stripe) {
-          ctx.strokeStyle = skin.stripe;
-          ctx.lineWidth = 1.65 * s;
-          ctx.lineCap = 'round';
-          for (const offset of [-2.8, 0, 2.8]) {
-            const fx = skel.foreheadS.x + offset * s * 0.85;
-            const fy = skel.foreheadS.y + Math.abs(offset) * 0.16 * s;
-            ctx.beginPath();
-            ctx.moveTo(fx, fy - 2.0 * s);
-            ctx.lineTo(fx + (skel.noseS.x - skel.foreheadS.x) * 0.18, fy + 2.0 * s);
-            ctx.stroke();
-          }
-        }
-
-        // Perspective-foreshortened kawaii eyes (far eye narrows smoothly & hides behind cheek!)
         const gazeX = clamp(skel.headFwdDir.x * 0.65, -0.65, 0.65);
         const spinT = pose.fx.time || 0;
-        drawKawaiiEye(ctx, skel.eyeLS, pose.eyeOpenL, pose.eyeMood, skin, s, skel.eyeLFacing, gazeX, spinT);
-        drawKawaiiEye(ctx, skel.eyeRS, pose.eyeOpenR, pose.eyeMood, skin, s, skel.eyeRFacing, gazeX, spinT);
-
-        // Delicate nose (only when front face is visible, respects showNose toggle)
-        if (skin.showNose !== false && skin.nose && skel.faceTowardCam > 0.02) {
-          const nw = skin.species === 'bear' || skin.species === 'dog' ? 2.0 * s : 1.35 * s;
-          ctx.beginPath();
-          ctx.ellipse(skel.noseS.x, skel.noseS.y, nw, nw * 0.72, 0, 0, Math.PI * 2);
-          ctx.fillStyle = skin.nose;
-          ctx.fill();
-        }
+        const eyeUp = skin.species === 'bunny' ? -1.3 : -0.8;
+        drawKawaiiEye(ctx, face.eye(-1, 4.4, eyeUp), pose.eyeOpenL, pose.eyeMood, skin, s, gazeX, spinT);
+        drawKawaiiEye(ctx, face.eye(1, 4.4, eyeUp), pose.eyeOpenR, pose.eyeMood, skin, s, gazeX, spinT);
 
         // Open mouth when meowing / yawning!
-        if (pose.mouthOpen > 0.14 && skel.faceTowardCam > -0.05) {
+        const mouth = face.snout(0, -5.5);
+        if (pose.mouthOpen > 0.14 && mouth.facing > 0) {
           ctx.beginPath();
           ctx.ellipse(
-            skel.mouthS.x,
-            skel.mouthS.y + 0.6 * s,
-            2.0 * s * (0.65 + pose.mouthOpen * 0.45),
+            mouth.x,
+            mouth.y,
+            2.0 * s * (0.65 + pose.mouthOpen * 0.45) * foreshorten(Math.min(1, 0.1 + mouth.facing * 2.5)),
             2.5 * s * pose.mouthOpen,
             0,
             0,
@@ -811,14 +1122,30 @@ export function renderCat(ctx, pose, skin, options) {
           ctx.fillStyle = '#e05372';
           ctx.fill();
         }
-
         ctx.restore();
-      }
 
-      // Santa hat
-      if (skin.accessory === 'santa') {
-        drawSantaHat(ctx, skel, s, headAngle, 0, false);
+        // Delicate nose (respects showNose toggle). Not clipped, so from the side it is a small button at the tip of
+        // the face, where it sits a little lower to stay clear of the eye
+        const nose = face.snout(0, -4.3 + 0.6 * smoothstep(-0.05, 0.6, skel.faceTowardCam));
+        if (skin.showNose !== false && skin.nose && nose.facing > -0.6) {
+          const nw = skin.species === 'bear' || skin.species === 'dog' ? 2.0 * s : 1.35 * s;
+          ctx.save();
+          // As the face turns away the head covers it, bit by bit from the inside
+          const covered = lerp(0.86 - (nw / s - 1.35) * 0.08, 1.1, smoothstep(-0.16, -0.66, nose.facing));
+          if (nose.facing < -0.16) {
+            ctx.beginPath();
+            ctx.rect(-20 * s, -20 * s, 40 * s, 40 * s);
+            ctx.ellipse(0, 0, headRx * covered, headRy * covered, 0, 0, Math.PI * 2);
+            ctx.clip('evenodd');
+          }
+          ctx.beginPath();
+          ctx.ellipse(nose.x, nose.y, nw, nw * 0.72, 0, 0, Math.PI * 2);
+          ctx.fillStyle = skin.nose;
+          ctx.fill();
+          ctx.restore();
+        }
       }
+      ctx.restore();
     },
   });
 
@@ -835,19 +1162,19 @@ export function renderCat(ctx, pose, skin, options) {
   return skel;
 }
 
-function drawKawaiiEye(ctx, pt, openAmount, mood, skin, s, eyeFacing = 1, gazeX = 0, timeSec = 0) {
-  // For dizzy vertigo eyes, keep eyes clearly visible even when upside down!
-  const effFacing = mood === 'dizzy' ? Math.max(eyeFacing, 0.42) : eyeFacing;
-  if (effFacing <= 0.10) return;
+/** How wide something on the face still looks, from 1 when it faces the viewer down to 0 at the edge of the head. */
+const foreshorten = (facing) => Math.pow(clamp((facing + 0.03) / 1.03, 0, 1), 0.62);
 
-  // Spherical foreshortening: eyes narrow organically as they turn toward the cheek edge
-  const foreshortenX = clamp(Math.pow(effFacing, 0.62), 0.32, 1.0);
-  const alphaFade = mood === 'dizzy' ? 1 : clamp((effFacing - 0.10) / 0.18, 0, 1);
+function drawKawaiiEye(ctx, spot, openAmount, mood, skin, s, gazeX = 0, timeSec = 0) {
+  // For dizzy vertigo eyes, keep eyes clearly visible even when upside down!
+  const facing = mood === 'dizzy' ? Math.max(spot.facing, 0.42) : spot.facing;
+  const foreshortenX = foreshorten(facing);
+  if (foreshortenX < 0.02) return;
   const er = 2.85 * s * (skin.eyeSize || 1.0);
   const pScale = skin.pupilSize || 1.0;
+  const pt = { x: spot.x, y: spot.y };
 
   ctx.save();
-  ctx.globalAlpha *= alphaFade;
 
   // Animated hypnotic vertigo spiral eyes (crisp distinct loops that NEVER blob at desktop size!)
   if (mood === 'dizzy') {
@@ -882,14 +1209,14 @@ function drawKawaiiEye(ctx, pt, openAmount, mood, skin, s, eyeFacing = 1, gazeX 
 
   // Happy squinted ^ ^ or Peaceful sleepy - -
   if (openAmount < 0.2 || mood === 'sleep') {
-    ctx.strokeStyle = skin.eyeStyle === 'ring' ? skin.eyeIris : '#241811';
-    ctx.lineWidth = 1.8 * s;
+    ctx.strokeStyle = closedEyeColor(skin);
+    ctx.lineWidth = 1.4 * s;
     ctx.lineCap = 'round';
     ctx.beginPath();
     if (mood === 'happy') {
-      ctx.ellipse(pt.x, pt.y + 0.9 * s, er * 0.78 * foreshortenX, er * 0.68, 0, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.ellipse(pt.x, pt.y + 0.9 * s, er * 0.92 * foreshortenX, er * 0.78, 0, Math.PI * 1.12, Math.PI * 1.88);
     } else {
-      ctx.ellipse(pt.x, pt.y - 0.5 * s, er * 0.78 * foreshortenX, er * 0.65, 0, Math.PI * 0.15, Math.PI * 0.85);
+      ctx.ellipse(pt.x, pt.y - 0.5 * s, er * 0.92 * foreshortenX, er * 0.7, 0, Math.PI * 0.12, Math.PI * 0.88);
     }
     ctx.stroke();
     ctx.restore();
@@ -972,7 +1299,7 @@ function drawKawaiiEye(ctx, pt, openAmount, mood, skin, s, eyeFacing = 1, gazeX 
   ctx.restore();
 }
 
-const COLLAR_UP = 4.2; // how far up the neck it sits
+const COLLAR_UP = 2.9; // how far up the neck it sits
 const COLLAR_R = 7.7;
 
 /** The strap runs round the neck; only the half facing the viewer is drawn. */
@@ -1030,49 +1357,192 @@ function drawCollarCharm(ctx, skel, skin, s) {
   }
 }
 
-function drawSantaHat(ctx, skel, s, headAngle, outline, isOutlinePass) {
+function santaHat(skel, s) {
+  const { front, up, side } = skel.headAxes;
+  const at = (p) => ({ ...project(p, skel.originX, skel.originY, s), w: p });
+  // It sits a little back and to one side
+  const top = unit3(along3(along3(up, front, -0.16), side, 0.1));
+  const ahead = unit3(along3(front, top, -dot3(front, top)));
+  const across = cross3(ahead, top);
+  const base = along3(skel.headW, top, 9.0);
+  const R = 5.7;
+
+  // Fluffy trim: a ring on the crown. facing is above 0 where the head doesn't hide it
+  const trim = [];
+  for (let i = 0; i < 28; i++) {
+    const a = (i / 28) * Math.PI * 2;
+    const out = along3(along3(vec3(), ahead, Math.cos(a)), across, Math.sin(a));
+    const p = at(along3(base, out, R));
+    p.facing = project(along3(along3(vec3(), out, 0.43), top, 0.9), 0, 0, 1).depth;
+    trim.push(p);
+  }
+
+  // Soft cone: straight up at first, then it folds over backwards and hangs down by its own weight
+  const fold = along3(along3(base, top, 8.6), ahead, -1.6);
+  const end = along3(along3(along3(fold, ahead, -6.4), side, 2.6), vec3(0, -1, 0), 2.2);
+  const cone = [];
+  for (let i = 0; i <= 20; i++) {
+    const u = i / 20;
+    const v = 1 - u;
+    const p = at(along3(along3(along3(vec3(), base, v * v), fold, 2 * v * u), end, u * u));
+    p.r = lerp(R + 0.2, 1.5, Math.pow(u, 0.85)) * s;
+    cone.push(p);
+  }
+  const pom = at(along3(along3(end, ahead, -1.4), vec3(0, -1, 0), 1.8));
+  pom.r = 2.7 * s;
+  return { trim, cone, pom, middle: at(base).depth, fromBelow: project(top, 0, 0, 1).depth < 0 };
+}
+
+/** Draws the stretches of the trim where value(point) is above 0, with soft ends. */
+function drawTrim(ctx, trim, s, value, expand = 0) {
+  const n = trim.length;
+  const runs = [];
+  const values = trim.map(value);
+  const first = values.findIndex((v, i) => v > 0 && values[(i + n - 1) % n] <= 0);
+  if (first < 0 && values[0] <= 0) return;
+  let run = null;
+  for (let k = 0; k <= n; k++) {
+    const i = (Math.max(first, 0) + k) % n;
+    const h = (i + n - 1) % n;
+    if (k && values[i] > 0 !== values[h] > 0) {
+      const t = values[h] / (values[h] - values[i]);
+      const edge = { x: lerp(trim[h].x, trim[i].x, t), y: lerp(trim[h].y, trim[i].y, t) };
+      if (values[i] > 0) runs.push((run = [edge]));
+      else {
+        run.push(edge);
+        run = null;
+      }
+    }
+    if (values[i] > 0 && (k < n || first < 0)) {
+      if (!run) runs.push((run = []));
+      run.push(trim[i]);
+    }
+  }
+  const stroke = (color, width, dx, dy) => {
+    ctx.beginPath();
+    for (const r of runs) r.forEach((p, i) => (i ? ctx.lineTo(p.x + dx, p.y + dy) : ctx.moveTo(p.x + dx, p.y + dy)));
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  };
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (expand) {
+    stroke('#ffffff', 4.0 * s + expand * 2, 0, 0);
+  } else {
+    stroke('#d8d4ca', 4.0 * s, 0, 0);
+    stroke('#f8f6f1', 3.0 * s, -0.15 * s, -0.4 * s);
+  }
+}
+
+function drawHatPieces(ctx, hat, s, expand = 0) {
+  const { trim, middle } = hat;
+  drawTrim(ctx, trim, s, (p) => middle - p.depth, expand);
+  drawHatTop(ctx, hat, s, expand);
+  drawTrim(ctx, trim, s, (p) => p.depth - middle, expand);
+  if (!expand) drawPomOverTrim(ctx, hat, s);
+}
+
+/** From behind the pom-pom hangs in front of the trim. It comes out from under it bit by bit. */
+function drawPomOverTrim(ctx, { trim, pom }, s) {
+  const distance = (p) => Math.hypot(p.x - pom.x, p.y - pom.y);
+  const near = trim.reduce((a, b) => (distance(b) < distance(a) ? b : a));
+  const out = smoothstep(-1.5, 2.5, pom.depth - near.depth);
+  if (out <= 0) return;
+  // The side away from the trim comes first
+  const d = distance(near) || 1;
+  const shift = 2 * pom.r * (1 - out);
   ctx.save();
-  ctx.translate(skel.crownS.x, skel.crownS.y + 1.5 * s);
-  ctx.rotate(headAngle - 0.14);
-
-  const red = isOutlinePass ? '#ffffff' : '#d92d2d';
-  const white = '#ffffff';
-
-  // Red cone flopping over to the right
   ctx.beginPath();
-  ctx.moveTo(-8.5 * s, 1.5 * s);
-  ctx.quadraticCurveTo(-2 * s, -12.5 * s, 11.5 * s, -5.0 * s);
-  ctx.quadraticCurveTo(4 * s, -2.5 * s, 7.5 * s, 1.5 * s);
-  ctx.closePath();
-  ctx.fillStyle = red;
-  ctx.fill();
-  if (isOutlinePass) {
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = outline * 2.1;
-    ctx.strokeStyle = white;
-    ctx.stroke();
-  }
-
-  // Fluffy brim & pom-pom (subtle warm snow tint + soft shading so it stands out inside white sticker rim)
-  const trimCol = isOutlinePass ? '#ffffff' : '#f4f2ec';
-  drawCapsule(ctx, -8.2 * s, 1.6 * s, 2.8 * s + outline, 7.6 * s, 1.6 * s, 2.8 * s + outline, trimCol);
-  if (!isOutlinePass) {
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.14)';
-    ctx.lineWidth = 0.85 * s;
-    ctx.stroke();
-  }
-
-  ctx.beginPath();
-  ctx.arc(11.8 * s, -4.6 * s, 3.0 * s + outline, 0, Math.PI * 2);
-  ctx.fillStyle = trimCol;
-  ctx.fill();
-  if (!isOutlinePass) {
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.14)';
-    ctx.lineWidth = 0.85 * s;
-    ctx.stroke();
-  }
-
+  ctx.arc(pom.x + ((pom.x - near.x) / d) * shift, pom.y + ((pom.y - near.y) / d) * shift, pom.r + 0.3 * s, 0, Math.PI * 2);
+  ctx.clip();
+  drawPom(ctx, pom, s);
   ctx.restore();
+}
+
+function drawPom(ctx, pom, s, expand = 0) {
+  let fill = '#ffffff';
+  if (!expand) {
+    fill = ctx.createRadialGradient(pom.x - 0.8 * s, pom.y - s, 0.3 * s, pom.x, pom.y, pom.r);
+    fill.addColorStop(0, '#ffffff');
+    fill.addColorStop(0.6, '#f5f2eb');
+    fill.addColorStop(1, '#d8d4ca');
+  }
+  ctx.beginPath();
+  ctx.arc(pom.x, pom.y, pom.r + expand, 0, Math.PI * 2);
+  ctx.fillStyle = fill;
+  ctx.fill();
+}
+
+/** The red part and the pom-pom. */
+function drawHatTop(ctx, { trim, cone, pom, fromBelow }, s, expand = 0) {
+  const drawCone = () => {
+    let fill = '#ffffff';
+    if (!expand) {
+      fill = ctx.createLinearGradient(cone[8].x - 6 * s, cone[8].y - 7 * s, cone[8].x + 5 * s, cone[8].y + 8 * s);
+      fill.addColorStop(0, '#ee4b45');
+      fill.addColorStop(0.5, '#d92d2d');
+      fill.addColorStop(1, '#ad1c20');
+    }
+    // A row of balls, so it holds its shape when seen end-on, too
+    ctx.beginPath();
+    for (const p of cone) {
+      ctx.moveTo(p.x + p.r + expand, p.y);
+      ctx.arc(p.x, p.y, p.r + expand, 0, Math.PI * 2);
+    }
+    ctx.fillStyle = fill;
+    ctx.fill();
+  };
+  drawCone();
+  drawPom(ctx, pom, s, expand);
+  if (expand) return;
+  // The part of the cone that is nearer than the pom-pom goes over it again
+  const ball = { x: pom.x, y: pom.y, z: pom.depth * s, rx: pom.r, ry: pom.r, angle: 0 };
+  ctx.beginPath();
+  const over = [3, 7, 11, 15]
+    .map((i) => cone[i])
+    .filter((p) => traceBallOverHead(ctx, { x: p.x, y: p.y, z: p.depth * s, r: p.r }, ball));
+  if (over.length) {
+    ctx.save();
+    ctx.clip();
+    ctx.beginPath();
+    ctx.arc(pom.x, pom.y, pom.r + 0.3 * s, 0, Math.PI * 2);
+    ctx.clip();
+    drawCone();
+    ctx.restore();
+  }
+  if (!fromBelow) return;
+  // Seen from below the trim closes the hat
+  ctx.beginPath();
+  trim.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+  ctx.fillStyle = '#f8f6f1';
+  ctx.fill();
+}
+
+/** The whole hat, with the head covering what is behind it. */
+function drawSantaHat(ctx, skel, s, head) {
+  const hat = santaHat(skel, s);
+  const { trim, cone, pom, middle } = hat;
+  drawTrim(ctx, trim, s, (p) => Math.min(p.facing, middle - p.depth));
+
+  // All of it shows past the edge of the head, and over the head only what is nearer than the head. The head is traced
+  // mirrored, against the direction of the others, so it cuts a hole that they fill again.
+  ctx.save();
+  ctx.save();
+  ctx.translate(head.x, head.y);
+  ctx.rotate(head.angle);
+  ctx.scale(-1, 1);
+  tracePlushHeadPath(ctx, head.rx - 0.3 * s, head.ry - 0.3 * s);
+  ctx.restore();
+  ctx.rect(head.x - 60 * s, head.y - 60 * s, 120 * s, 120 * s);
+  for (const p of [cone[0], cone[4], cone[8], cone[12], cone[16], pom]) {
+    traceBallOverHead(ctx, { x: p.x, y: p.y, z: p.depth * s, r: p.r }, head);
+  }
+  ctx.clip();
+  drawHatPieces(ctx, hat, s);
+  ctx.restore();
+  drawTrim(ctx, trim, s, (p) => Math.min(p.facing, p.depth - middle));
+  drawPomOverTrim(ctx, hat, s);
 }
 
 function renderCatFx(ctx, pose, skel, skin) {

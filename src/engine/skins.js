@@ -67,7 +67,7 @@ export const SKINS = [
     eyeStyle: 'glossy',
     eyeIris: '#48b85a',
     eyePupil: '#121417',
-    showNose: true,
+    showNose: false,
     nose: '#e895a4',
     mouth: '#563c44',
     accessory: 'bowtie',
@@ -117,7 +117,7 @@ export const SKINS = [
     eyeIris: '#46a8f2',
     eyePupil: '#132238',
     showNose: true,
-    nose: '#433024',
+    nose: '#c98f86',
     mouth: '#4a3529',
     accessory: 'none',
     accessoryColor: '#3b82f6',
@@ -140,7 +140,7 @@ export const SKINS = [
     eyeStyle: 'ring',
     eyeIris: '#f3c638',
     eyePupil: '#1a1b1f',
-    showNose: true,
+    showNose: false,
     nose: '#635c61',
     mouth: '#484a52',
     accessory: 'bell',
@@ -177,8 +177,8 @@ export const SKINS = [
     earType: 'bunny',
     tailType: 'puff',
     voice: 'bunny',
-    coat: '#faf7f5',
-    coatDark: '#e9e1dc',
+    coat: '#f8f3f1',
+    coatDark: '#dfd1cc',
     coatLight: '#ffffff',
     belly: '#ffffff',
     pawTip: '#f5e8e6',
@@ -261,8 +261,8 @@ export const SKINS = [
     eyeStyle: 'ring',
     eyeIris: '#f3c638',
     eyePupil: '#111114',
-    showNose: false,
-    nose: '#d98899',
+    showNose: true,
+    nose: '#d92d2d',
     mouth: '#f28ca0',
     accessory: 'santa',
     accessoryColor: '#d92d2d',
@@ -285,6 +285,14 @@ export function lightenHex(hex, amount = 0.16) {
   const g = Math.min(255, Math.round(((n >> 8) & 255) + (255 - ((n >> 8) & 255)) * amount));
   const b = Math.min(255, Math.round((n & 255) + (255 - (n & 255)) * amount));
   return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
+}
+
+/** The colour part of the way from one to the other. */
+export function mixHex(from, to, amount) {
+  const a = parseInt(from.slice(1, 7), 16);
+  const b = parseInt(to.slice(1, 7), 16);
+  const at = (shift) => Math.round(((a >> shift) & 255) + (((b >> shift) & 255) - ((a >> shift) & 255)) * amount);
+  return `#${((1 << 24) | (at(16) << 16) | (at(8) << 8) | at(0)).toString(16).slice(1)}`;
 }
 
 export function normalizeSkin(skin) {

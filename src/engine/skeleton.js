@@ -1,7 +1,7 @@
 // Upgraded 3D articulated multi-species skeleton (cat, fox, bunny, bear, dog)
 // Plush kawaii proportions, smooth spine/neck transitions, species-specific ear/tail geometry, and pose blending
 
-import { lerp, lerp3, lerpAngle, rotX, rotY, rotZ, add3, project, vec3 } from './math3d.js';
+import { lerp, lerp3, lerpAngle, rotX, rotY, rotZ, add3, along3, project, unit3, vec3 } from './math3d.js';
 
 /**
  * Canonical standing pose shared by all 16 animations and smooth pose blending.
@@ -131,6 +131,7 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
   const tailType = skin?.tailType || 'cat';
   const isBear = skin?.species === 'bear';
   const isBunny = skin?.species === 'bunny';
+  const hat = skin?.accessory === 'santa';
 
   function toWorld(p) {
     let v = {
@@ -194,16 +195,26 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
     earBack = -0.4;
     earBaseW = 3.0;
   } else if (earType === 'floppy') {
-    earH = -3.8;
-    earOut = 10.8;
-    earBack = -1.0;
-    earBaseW = 3.6;
+    earH = -4.6;
+    earOut = 12.2;
+    earBack = -1.2;
+    earBaseW = 2.6;
+  }
+
+  if (hat) {
+    earOut += 3.4;
+    earH -= 1.6;
   }
 
   const buildEar = (side) => {
     const twitch = side < 0 ? pose.earTwitchL : pose.earTwitchR;
-    const b1 = headLocalToCat(vec3(-earBaseW, earType === 'floppy' ? 4.4 : 4.2, side * 9.2));
-    const b2 = headLocalToCat(vec3(earBaseW, earType === 'floppy' ? 5.8 : 7.0, side * 1.8));
+    const floppy = earType === 'floppy';
+    // Under a hat the ears sit further out, either side of it
+    const [low, high] = floppy ? [[6.8, 7.8], [6.8, 7.8]] : hat ? [[2.6, 10.6], [7.4, 6.4]] : [[4.2, 9.2], [7.0, 1.8]];
+    const b1 = headLocalToCat(vec3(-earBaseW, low[0], side * low[1]));
+    const b2 = headLocalToCat(vec3(earBaseW, high[0], side * high[1]));
+    // A floppy ear folds over here before it hangs down
+    const bend = headLocalToCat(vec3(-0.6, 5.2 + twitch * 1.2, side * (13.4 + flat * 1.2 + twitch * 1.6)));
     const tip = headLocalToCat(
       vec3(
         earBack - flat * 5.2,
@@ -219,29 +230,16 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
       b1S: toScreen(b1W),
       b2S: toScreen(b2W),
       tipS: toScreen(tipW),
+      bendS: toScreen(toWorld(bend)),
     };
   };
 
   const earL = buildEar(-1);
   const earR = buildEar(1);
 
-  // Spherical surface-mounted eyes (recessed cleanly INSIDE head radius so they NEVER pop out!)
-  // Head local radii approx (rx=10.6, ry=9.8, rz=11.0); place eyes snugly on front-lower curved cheeks
-  const eyeY = isBunny ? -1.4 : -0.9;
-  const eyeX = 8.2;
-  const eyeZ = 4.4;
-  const eyeLL     = headLocalToCat(vec3(eyeX, eyeY, -eyeZ));
-  const eyeRL     = headLocalToCat(vec3(eyeX, eyeY, eyeZ));
-  const noseL     = headLocalToCat(vec3(9.6, -3.0, 0));
-  const mouthL    = headLocalToCat(vec3(9.2, -4.6, 0));
-  const foreheadL = headLocalToCat(vec3(7.4, 4.4, 0));
   const crownL    = headLocalToCat(vec3(0.4, 10.2, 0));
   const collarL   = vec3(chestL.x + 2.6, chestL.y + 2.8, curl * 2.4);
   const headFwdL  = headLocalToCat(vec3(10, 0, 0));
-
-  // Per-eye outward surface normals in local head space (for exact spherical foreshortening & backface hiding!)
-  const eyeNormLL = headLocalToCat(vec3(eyeX + 8.6, eyeY - 0.5, -eyeZ - 4.6));
-  const eyeNormRL = headLocalToCat(vec3(eyeX + 8.6, eyeY - 0.5, eyeZ + 4.6));
 
   // 4 legs attached cleanly to lower flanks
   const legAttach = {
@@ -328,30 +326,18 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
   const crownW  = toWorld(crownL);
   const backW   = toWorld(vec3(midL.x, midL.y + 10, midL.z)); // straight up from the middle of the spine
 
-  const eyeLW = toWorld(eyeLL);
-  const eyeRW = toWorld(eyeRL);
-  const eyeNormLW = toWorld(eyeNormLL);
-  const eyeNormRW = toWorld(eyeNormRL);
-  const noseW = toWorld(noseL);
-  const mouthW = toWorld(mouthL);
-  const foreheadW = toWorld(foreheadL);
   const headFwdW = toWorld(headFwdL);
+  // Which way the head points, as unit vectors: out of the face, out of the crown, out of the right ear
+  const headAxis = (v) => unit3(along3(toWorld(headLocalToCat(v)), headW, -1));
+  const headAxes = { front: headAxis(vec3(10, 0, 0)), up: headAxis(vec3(0, 10, 0)), side: headAxis(vec3(0, 0, 10)) };
+  // Which way the inside of a round ear points on screen: ahead and a little outwards
+  earL.faceS = project(unit3(along3(headAxes.front, headAxes.side, -0.55)), 0, 0, 1);
+  earR.faceS = project(unit3(along3(headAxes.front, headAxes.side, 0.55)), 0, 0, 1);
 
   const fdx = (headFwdW.x - headW.x) / 10;
   const fdy = (headFwdW.y - headW.y) / 10;
   const fdz = (headFwdW.z - headW.z) / 10;
   const faceTowardCam = fdy * 0.425 + fdz * 0.905;
-
-  // Per-eye dot product with camera direction (0, SIN_P=0.425, COS_P=0.905)
-  const calcEyeFacing = (eyeW, normEndW) => {
-    const nx = normEndW.x - eyeW.x;
-    const ny = normEndW.y - eyeW.y;
-    const nz = normEndW.z - eyeW.z;
-    const nl = Math.hypot(nx, ny, nz) || 1;
-    return (ny / nl) * 0.425 + (nz / nl) * 0.905;
-  };
-  const eyeLFacing = calcEyeFacing(eyeLW, eyeNormLW);
-  const eyeRFacing = calcEyeFacing(eyeRW, eyeNormRW);
 
   return {
     pelvisW, midW, chestW, neckW, headW, collarW, crownW, backW,
@@ -363,15 +349,8 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
     collarS: toScreen(collarW),
     crownS: toScreen(crownW),
     earL, earR,
-    eyeLW, eyeRW, noseW, mouthW, foreheadW,
-    eyeLS: toScreen(eyeLW),
-    eyeRS: toScreen(eyeRW),
-    eyeLFacing,
-    eyeRFacing,
-    noseS: toScreen(noseW),
-    mouthS: toScreen(mouthW),
-    foreheadS: toScreen(foreheadW),
     headFwdDir: { x: fdx, y: fdy, z: fdz },
+    headAxes,
     faceTowardCam,
     legs,
     tailPointsW,

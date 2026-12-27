@@ -185,14 +185,6 @@ export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
     ctx.fill();
   }
 
-  // Santa Paws festive red & snowy cuff at base of paw
-  if (skin?.accessory === 'santa') {
-    ctx.fillStyle = '#d92d2d';
-    ctx.fillRect(-12, 7.6, 24, 5);
-    ctx.fillStyle = '#f8f6f0';
-    ctx.fillRect(-12, 6.4, 24, 2.0);
-  }
-
   ctx.restore();
 
   // 5. Tiny bear claw nubs on top of toes for Bear species
