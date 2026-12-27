@@ -32,8 +32,13 @@ pub fn start_mouse_hook(app: AppHandle) {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
+        DESKTOP_READOBJECTS, HDESK, UOI_NAME,
+    };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -47,6 +52,26 @@ pub fn start_mouse_hook(app: AppHandle) {
         SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEWHEEL, WS_EX_LAYERED,
         WS_EX_TRANSPARENT,
     };
+
+    unsafe fn desktop_name(desktop: HDESK) -> [u16; 64] {
+        let mut name = [0u16; 64];
+        let size = std::mem::size_of_val(&name) as u32;
+        GetUserObjectInformationW(desktop as _, UOI_NAME, name.as_mut_ptr() as _, size, std::ptr::null_mut());
+        name
+    }
+
+    /// UAC prompts, the sign-in screen and Ctrl+Alt+Del appear on a separate "secure desktop".
+    /// None of its windows are visible to us and our overlay can't be drawn there, so the only sign
+    /// is that the desktop being shown is no longer ours (opening the secure one is refused).
+    unsafe fn is_our_desktop_shown() -> bool {
+        let shown = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if shown.is_null() {
+            return false;
+        }
+        let ours = desktop_name(shown) == desktop_name(GetThreadDesktop(GetCurrentThreadId()));
+        CloseDesktop(shown);
+        ours
+    }
 
     /// Checks whether a window belongs to a Windows 10/11 higher-Z-band Shell/XAML modal host
     /// (OpenWith, Start Menu, Search, Quick Settings, Emoji/Clipboard, Snipping Tool, UAC, etc.)
@@ -323,11 +348,11 @@ pub fn start_mouse_hook(app: AppHandle) {
                 if sys_check_tick % 2 == 0 {
                     let self_pid = std::process::id();
                     let cur_pt = POINT { x: prev_x, y: prev_y };
-                    let mut need_real_cursor = if let Some(ov_hwnd) = overlay_hwnd {
-                        prev_x != i32::MIN && is_cursor_occluded_by_higher_window(ov_hwnd, cur_pt, self_pid)
-                    } else {
-                        false
-                    };
+                    let mut need_real_cursor = !is_our_desktop_shown();
+                    if let Some(ov_hwnd) = overlay_hwnd {
+                        need_real_cursor = need_real_cursor
+                            || (prev_x != i32::MIN && is_cursor_occluded_by_higher_window(ov_hwnd, cur_pt, self_pid));
+                    }
 
                     // Also check foreground window & window directly under cursor for Windows 10/11
                     // higher-Z-band Shell modals (OpenWith.exe, Start Menu, Search, Quick Settings,

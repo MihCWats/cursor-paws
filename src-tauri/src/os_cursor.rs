@@ -1,6 +1,7 @@
 // Safe cross-platform OS cursor hiding & restoration when Laser Dot or Yarn Ball cursor is active.
 // - Never hides OCR_CROSS (crosshair) so screenshot tools & graphics apps always keep a usable crosshair!
-// - Automatically temporarily restores all OS cursors while Windows Snipping Tool / ScreenClippingHost is active.
+// - Automatically temporarily restores all OS cursors while Windows Snipping Tool / ScreenClippingHost is active,
+//   and on the secure desktop (UAC prompts, sign-in screen, Ctrl+Alt+Del) where our own pointer can't be drawn.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
