@@ -6,7 +6,7 @@
 // - Optional white die-cut sticker outline + crisp reaction FX
 
 import { buildSkeleton } from './skeleton.js';
-import { clamp, lerp } from './math3d.js';
+import { along3, clamp, cross3, dot3, lerp, lerp3, project, smoothstep, unit3, wrapAngle } from './math3d.js';
 
 function drawCapsule(ctx, x1, y1, r1, x2, y2, r2, fillStyle) {
   const dx = x2 - x1;
@@ -38,7 +38,7 @@ function drawCapsule(ctx, x1, y1, r1, x2, y2, r2, fillStyle) {
 /**
  * Draws a continuous smooth variable-width ribbon along a polyline (for seamless organic tails!).
  */
-function drawTaperedSpline(ctx, pts, radii, fillStyle, tipColor = null, tipStartFrac = 0.65) {
+function drawTaperedSpline(ctx, pts, radii, fillStyle, tipColor = null, tipStartFrac = 0.65, rings = null) {
   if (pts.length < 2) return;
   // Subdivide via quadratic midpoints for ultra-smooth curvature
   const smoothPts = [];
@@ -101,7 +101,29 @@ function drawTaperedSpline(ctx, pts, radii, fillStyle, tipColor = null, tipStart
   ctx.fillStyle = fillStyle;
   ctx.fill();
 
-  // Optional clipped tail tip (e.g. fluffy white Fox tail tip or tabby rings)
+  // Optional soft rings, bowed towards the tip as if they wrap around. Clipped, so they never stick out past the fur.
+  if (rings) {
+    ctx.save();
+    drawRibbonPath();
+    ctx.clip();
+    ctx.strokeStyle = rings.color;
+    for (const { at, width } of rings.marks) {
+      const i = Math.round(at * (smoothPts.length - 1));
+      const { x, y } = smoothPts[i];
+      const r = smoothR[i];
+      const ang = Math.atan2(smoothPts[i + 1].y - smoothPts[i - 1].y, smoothPts[i + 1].x - smoothPts[i - 1].x);
+      const ux = Math.cos(ang) * r;
+      const uy = Math.sin(ang) * r;
+      ctx.beginPath();
+      ctx.moveTo(x - ux * 0.55 - uy * 1.5, y - uy * 0.55 + ux * 1.5);
+      ctx.quadraticCurveTo(x + ux * 0.9, y + uy * 0.9, x - ux * 0.55 + uy * 1.5, y - uy * 0.55 - ux * 1.5);
+      ctx.lineWidth = width;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Optional clipped tail tip (e.g. fluffy white Fox tail tip or darker tabby tip)
   if (tipColor) {
     ctx.save();
     drawRibbonPath();
@@ -185,22 +207,20 @@ function drawEarShape(ctx, ear, earType, s, expand, fillStyle) {
     return;
   }
 
-  // Sculpted curved cat / fox ear (enforce minimum base span so edge-on ears stay full, never needle-thin!)
-  let p1x = b1S.x, p1y = b1S.y, p2x = b2S.x, p2y = b2S.y;
-  const baseSpan = Math.hypot(p2x - p1x, p2y - p1y);
-  const minSpan = 5.4 * s;
-  if (baseSpan < minSpan) {
-    const tx = tipS.x - mx;
-    const ty = tipS.y - my;
-    const tl = Math.hypot(tx, ty) || 1;
-    const px = -ty / tl;
-    const py = tx / tl;
-    const half = minSpan * 0.5;
-    p1x = mx - px * half;
-    p1y = my - py * half;
-    p2x = mx + px * half;
-    p2y = my + py * half;
-  }
+  // Sculpted curved cat / fox ear. Seen edge-on its base lines up with its tip, so it's kept at least this wide across.
+  const tl = Math.hypot(tipS.x - mx, tipS.y - my) || 1;
+  const ax = (tipS.x - mx) / tl;
+  const ay = (tipS.y - my) / tl;
+  const hx = (b2S.x - b1S.x) * 0.5;
+  const hy = (b2S.y - b1S.y) * 0.5;
+  const across = hy * ax - hx * ay;
+  const minHalf = 2.7 * s;
+  const wide = (across < 0 ? -1 : 1) * Math.max(Math.abs(across), minHalf);
+  const slant = (hx * ax + hy * ay) * smoothstep(0, minHalf, Math.abs(across));
+  const p1x = mx - ax * slant + ay * wide;
+  const p1y = my - ay * slant - ax * wide;
+  const p2x = mx + ax * slant - ay * wide;
+  const p2y = my + ay * slant + ax * wide;
 
   const ctrl1x = lerp(p1x, tipS.x, 0.55) + (p1x - mx) * 0.25;
   const ctrl1y = lerp(p1y, tipS.y, 0.55) + (p1y - my) * 0.25;
@@ -225,6 +245,109 @@ function drawEarShape(ctx, ear, earType, s, expand, fillStyle) {
     ctx.lineWidth = 2.0 * s;
     ctx.stroke();
   }
+}
+
+/** Fills a stripe between two edges. pointAt(u, side) gives the edge on either side (1 or -1), u running 0..1 along it. */
+function fillStripe(ctx, pointAt) {
+  const steps = 16;
+  ctx.beginPath();
+  for (let i = 0; i <= steps; i++) {
+    const p = pointAt(i / steps, 1);
+    if (i === 0) ctx.moveTo(p.x, p.y);
+    else ctx.lineTo(p.x, p.y);
+  }
+  for (let i = steps; i >= 0; i--) {
+    const p = pointAt(i / steps, -1);
+    ctx.lineTo(p.x, p.y);
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
+/** Half the width of a tabby stripe: full where it starts (f = 0), tapering to a point (f = 1). */
+const stripeHalfWidth = (f) => 1.2 * Math.pow(Math.max(0, 1 - f * f), 0.75);
+
+/**
+ * Tabby stripes that wrap over the back in 3D, widest on the spine and pointed down each flank.
+ * Only the part facing the viewer is drawn, so they stay apart and in place whichever way the pet turns.
+ */
+function drawBackStripes(ctx, skel, bodyR, s, color) {
+  const reach = 1.45; // how far down the flanks they go, in radians from the spine
+  const minus = (a, b) => along3(a, b, -1);
+  const rear = unit3(minus(skel.midW, skel.pelvisW));
+  const front = unit3(minus(skel.chestW, skel.midW));
+  const back = minus(skel.backW, skel.midW);
+
+  ctx.fillStyle = color;
+  for (const t of [0.14, 0.42, 0.7]) {
+    const center = t < 0.5 ? lerp3(skel.pelvisW, skel.midW, t * 2) : lerp3(skel.midW, skel.chestW, t * 2 - 1);
+    const r = bodyR + 0.8 * (1 - Math.abs(t * 2 - 1)); // the torso is a little rounder in the middle
+    const axis = unit3(lerp3(rear, front, t));
+    const up = unit3(along3(back, axis, -dot3(back, axis)));
+    const side = cross3(axis, up);
+
+    // The half of the ring that faces the viewer
+    const facing = Math.atan2(project(side, 0, 0, 1).depth, project(up, 0, 0, 1).depth);
+    const from = Math.max(-reach, facing - Math.PI / 2);
+    const to = Math.min(reach, facing + Math.PI / 2);
+    if (to <= from) continue; // belly up
+
+    fillStripe(ctx, (u, edge) => {
+      const angle = lerp(from, to, u);
+      const f = Math.abs(angle) / reach;
+      const onSkin = along3(along3(center, up, Math.cos(angle) * r), side, Math.sin(angle) * r);
+      const p = along3(onSkin, axis, edge * stripeHalfWidth(f) - 0.9 * Math.sin(f * Math.PI));
+      return project(p, skel.originX, skel.originY, s);
+    });
+  }
+}
+
+/** Which way the chest faces, up the neck, and across. */
+function chestFrame(skel) {
+  const neck = unit3(along3(skel.neckW, skel.chestW, -1));
+  const ahead = along3(skel.chestW, skel.pelvisW, -1);
+  const front = unit3(along3(ahead, neck, -dot3(ahead, neck)));
+  return { neck, front, side: cross3(front, neck) };
+}
+
+/**
+ * A patch of fur on the front of the chest that slides out of sight round the edge as the pet turns away.
+ * across and down say how far it reaches from its middle, in radians.
+ */
+function drawChestPatch(ctx, skel, bodyR, s, color, across, down) {
+  const { neck, front, side } = chestFrame(skel);
+  const middle = unit3(along3(front, neck, 0.2));
+  const over = cross3(side, middle);
+  const { x, y, depth } = skel.chestS;
+  const steps = 48;
+  const rim = [];
+  for (let i = 0; i < steps; i++) {
+    const a = (i / steps) * Math.PI * 2;
+    const reach = 1 / Math.hypot(Math.cos(a) / across, Math.sin(a) / down);
+    let p = along3(skel.chestW, middle, bodyR * Math.cos(reach));
+    p = along3(p, side, bodyR * Math.sin(reach) * Math.cos(a));
+    p = along3(p, over, bodyR * Math.sin(reach) * Math.sin(a));
+    rim.push(project(p, skel.originX, skel.originY, s));
+  }
+  const inView = (i) => rim[(i + steps) % steps].depth > depth;
+  const first = rim.findIndex((_, i) => inView(i) && !inView(i - 1));
+  if (first < 0 && !inView(0)) return; // all of it is round the far side
+
+  ctx.beginPath();
+  let last = first;
+  for (let i = Math.max(first, 0), n = 0; n < steps && inView(i); i++, n++) {
+    last = i % steps;
+    ctx.lineTo(rim[last].x, rim[last].y);
+  }
+  if (first >= 0) {
+    // Close it along the edge of the chest, the short way round
+    const from = Math.atan2(rim[last].y - y, rim[last].x - x);
+    const to = Math.atan2(rim[first].y - y, rim[first].x - x);
+    ctx.arc(x, y, bodyR * s, from, to, wrapAngle(to - from) < 0);
+  }
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
 }
 
 function getTailRadii(tailType, s) {
@@ -370,8 +493,13 @@ export function renderCat(ctx, pose, skin, options) {
 
       let baseCol = skin.coat;
       let tipCol = null;
+      let tipStart = 0.78;
+      let rings = null;
       if (skin.pattern === 'siamese') baseCol = skin.stripe;
-      if (skin.pattern === 'fox') tipCol = skin.belly;
+      if (skin.pattern === 'fox') {
+        tipCol = skin.belly;
+        tipStart = 0.56;
+      }
       if (skin.pattern === 'spotted') baseCol = skin.stripe;
       if (skin.pattern === 'calico') {
         baseCol = skin.stripe;
@@ -379,26 +507,19 @@ export function renderCat(ctx, pose, skin, options) {
       }
       if (skin.pattern === 'tuxedo') tipCol = skin.belly;
 
-      drawTaperedSpline(ctx, skel.tailPointsS, tailRadii, baseCol, tipCol, skin.pattern === 'fox' ? 0.56 : 0.78);
-
-      // Soft tabby rings along tail
       if (skin.pattern === 'tabby' && skin.stripe) {
-        ctx.save();
-        ctx.strokeStyle = skin.stripe;
-        ctx.lineCap = 'round';
-        ctx.lineWidth = 2.0 * s;
-        for (let i = 1; i < skel.tailPointsS.length - 1; i++) {
-          const p = skel.tailPointsS[i];
-          const prev = skel.tailPointsS[i - 1];
-          const ang = Math.atan2(p.y - prev.y, p.x - prev.x) + Math.PI / 2;
-          const r = tailRadii[i] * 0.85;
-          ctx.beginPath();
-          ctx.moveTo(p.x - Math.cos(ang) * r, p.y - Math.sin(ang) * r);
-          ctx.lineTo(p.x + Math.cos(ang) * r, p.y + Math.sin(ang) * r);
-          ctx.stroke();
-        }
-        ctx.restore();
+        tipCol = skin.stripe;
+        tipStart = 0.9;
+        rings = {
+          color: skin.coatDark,
+          marks: [
+            { at: 0.54, width: 1.4 * s },
+            { at: 0.71, width: 1.7 * s },
+          ],
+        };
       }
+
+      drawTaperedSpline(ctx, skel.tailPointsS, tailRadii, baseCol, tipCol, tipStart, rings);
     },
   });
 
@@ -444,6 +565,7 @@ export function renderCat(ctx, pose, skin, options) {
   }
 
   // 3. Plush Torso + Coat Patterns + Collar/Bowtie
+  const headDepth = skel.headS.depth + 0.5;
   const torsoDepth = (skel.pelvisS.depth + skel.midS.depth + skel.chestS.depth) / 3;
   drawList.push({
     depth: torsoDepth,
@@ -467,25 +589,10 @@ export function renderCat(ctx, pose, skin, options) {
 
       // Pattern markings
       if (skin.pattern === 'tabby' && skin.stripe) {
-        ctx.save();
-        ctx.strokeStyle = skin.stripe;
-        ctx.lineCap = 'round';
-        ctx.lineWidth = 2.6 * s;
-        for (const t of [0.16, 0.44, 0.72]) {
-          const px = lerp(skel.pelvisS.x, skel.chestS.x, t);
-          const py = lerp(skel.pelvisS.y, skel.chestS.y, t);
-          ctx.beginPath();
-          ctx.moveTo(px - 1.5 * s, py - 7.4 * s);
-          ctx.quadraticCurveTo(px + 1.6 * s, py - 2.0 * s, px - 0.6 * s, py + 3.2 * s);
-          ctx.stroke();
-        }
-        ctx.restore();
+        drawBackStripes(ctx, skel, tR, s, skin.stripe);
       } else if (skin.pattern === 'tuxedo' || skin.pattern === 'fox') {
         // Fluffy cream/white chest bib & belly
-        ctx.beginPath();
-        ctx.ellipse(skel.chestS.x, skel.chestS.y + 2.2 * s, 6.4 * s, 6.2 * s, 0, 0, Math.PI * 2);
-        ctx.fillStyle = skin.belly;
-        ctx.fill();
+        drawChestPatch(ctx, skel, tR, s, skin.belly, 1.5, 1.05);
       } else if (skin.pattern === 'calico') {
         ctx.beginPath();
         ctx.ellipse(skel.pelvisS.x + 1.5 * s, skel.pelvisS.y - 2.4 * s, 6.2 * s, 5.0 * s, -0.3, 0, Math.PI * 2);
@@ -502,20 +609,25 @@ export function renderCat(ctx, pose, skin, options) {
         ctx.fill();
       } else if (skin.species === 'bear') {
         // Cozy teddy tummy patch
-        ctx.beginPath();
-        ctx.ellipse(skel.chestS.x, skel.chestS.y + 2.6 * s, 5.2 * s, 5.6 * s, 0, 0, Math.PI * 2);
-        ctx.fillStyle = skin.belly;
         ctx.globalAlpha = 0.45;
-        ctx.fill();
+        drawChestPatch(ctx, skel, tR, s, skin.belly, 0.75, 0.75);
         ctx.globalAlpha = 1;
       }
 
-      // Neck accessories (bowtie / bell / collar)
       if (skin.accessory === 'bowtie' || skin.accessory === 'bell' || skin.accessory === 'collar') {
-        drawNeckAccessory(ctx, skel, skin, s);
+        drawCollar(ctx, skel, skin, s);
       }
     },
   });
+  if (skin.accessory === 'bowtie' || skin.accessory === 'bell') {
+    // Over the body and legs but under the chin while the chest faces the viewer, behind the body once the pet turns away
+    const inFront = project(chestFrame(skel).front, 0, 0, 1).depth > 0;
+    const nearest = Math.max(...drawList.map((part) => part.depth));
+    drawList.push({
+      depth: inFront ? Math.min(nearest + 0.01, headDepth - 0.01) : torsoDepth - 0.01,
+      draw: () => drawCollarCharm(ctx, skel, skin, s),
+    });
+  }
 
   // 4. Ears
   const drawSingleEar = (ear, isLeft) => {
@@ -570,7 +682,7 @@ export function renderCat(ctx, pose, skin, options) {
 
   // 5. Kawaii Plush Head + Clipped Facial Markings + Perspective-Foreshortened Eyes + Accessories
   drawList.push({
-    depth: skel.headS.depth + 0.5,
+    depth: headDepth,
     draw: () => {
       // Base sculpted head silhouette
       ctx.save();
@@ -860,54 +972,62 @@ function drawKawaiiEye(ctx, pt, openAmount, mood, skin, s, eyeFacing = 1, gazeX 
   ctx.restore();
 }
 
-function drawNeckAccessory(ctx, skel, skin, s) {
-  const c = skel.collarS;
-  const col = skin.accessoryColor || '#d93232';
+const COLLAR_UP = 4.2; // how far up the neck it sits
+const COLLAR_R = 7.7;
 
-  // Soft curved collar strap
-  ctx.save();
-  ctx.strokeStyle = col;
-  ctx.lineWidth = 2.8 * s;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.arc(c.x, c.y - 3.6 * s, 7.6 * s, Math.PI * 0.22, Math.PI * 0.78);
-  ctx.stroke();
+/** The strap runs round the neck; only the half facing the viewer is drawn. */
+function drawCollar(ctx, skel, skin, s) {
+  const { neck, front, side } = chestFrame(skel);
+  const center = along3(skel.chestW, neck, COLLAR_UP);
+  const facing = Math.atan2(project(side, 0, 0, 1).depth, project(front, 0, 0, 1).depth);
+  ctx.fillStyle = skin.accessoryColor || '#d93232';
+  fillStripe(ctx, (u, edge) => {
+    const a = facing + (u - 0.5) * Math.PI;
+    const onNeck = along3(along3(center, front, Math.cos(a) * COLLAR_R), side, Math.sin(a) * COLLAR_R);
+    return project(along3(onNeck, neck, edge * 1.35), skel.originX, skel.originY, s);
+  });
+}
+
+/** The bell or bow at the front of the collar. */
+function drawCollarCharm(ctx, skel, skin, s) {
+  const { neck, front, side } = chestFrame(skel);
+  const at = along3(along3(skel.chestW, neck, COLLAR_UP), front, COLLAR_R + 0.6);
+  const place = (across, up) => project(along3(along3(at, side, across), neck, up), skel.originX, skel.originY, s);
+  const middle = place(0, 0);
+  // Curled up with the head tucked down over it: leave it out, or its ends would peek out beside the cheek
+  const tuck = along3(skel.headW, skel.chestW, -1);
+  if (Math.hypot(tuck.x, tuck.y, tuck.z) < 7) return;
 
   if (skin.accessory === 'bowtie') {
-    const bx = c.x;
-    const by = c.y + 3.8 * s;
-    ctx.fillStyle = col;
-    // Left & right bow wings
+    ctx.fillStyle = ctx.strokeStyle = skin.accessoryColor || '#d93232';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 0.8 * s;
+    for (const dir of [-1, 1]) {
+      const top = place(dir * 4.5, 2.5);
+      const bottom = place(dir * 4.5, -2.5);
+      ctx.beginPath();
+      ctx.moveTo(middle.x, middle.y);
+      ctx.lineTo(top.x, top.y);
+      ctx.lineTo(bottom.x, bottom.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.beginPath();
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx - 5.2 * s, by - 2.8 * s);
-    ctx.lineTo(bx - 5.2 * s, by + 2.8 * s);
-    ctx.closePath();
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx + 5.2 * s, by - 2.8 * s);
-    ctx.lineTo(bx + 5.2 * s, by + 2.8 * s);
-    ctx.closePath();
-    ctx.fill();
-    // Center knot
-    ctx.beginPath();
-    ctx.arc(bx, by, 1.9 * s, 0, Math.PI * 2);
+    ctx.arc(middle.x, middle.y, 1.9 * s, 0, Math.PI * 2);
     ctx.fillStyle = '#ff6b6b';
     ctx.fill();
-  } else if (skin.accessory === 'bell') {
-    const bx = c.x;
-    const by = c.y + 4.4 * s;
+  } else {
+    const bell = place(0, -1.6);
     ctx.beginPath();
-    ctx.arc(bx, by, 2.7 * s, 0, Math.PI * 2);
+    ctx.arc(bell.x, bell.y, 2.7 * s, 0, Math.PI * 2);
     ctx.fillStyle = '#e5e7eb';
     ctx.fill();
     ctx.beginPath();
-    ctx.arc(bx - 0.7 * s, by - 0.7 * s, 0.9 * s, 0, Math.PI * 2);
+    ctx.arc(bell.x - 0.7 * s, bell.y - 0.7 * s, 0.9 * s, 0, Math.PI * 2);
     ctx.fillStyle = '#ffffff';
     ctx.fill();
   }
-  ctx.restore();
 }
 
 function drawSantaHat(ctx, skel, s, headAngle, outline, isOutlinePass) {
@@ -1232,20 +1352,23 @@ function renderSmoothRollBall(ctx, pose, skin, skel, x, y, s, outline, stickerOu
   ctx.clip();
 
   if (skin.pattern === 'tabby' && skin.stripe) {
-    // Graceful curved tabby back stripes wrapping around the rolling ball (like catcursor.space!)
-    ctx.strokeStyle = skin.stripe;
-    ctx.lineCap = 'round';
-    ctx.lineWidth = 2.9 * s;
+    // The back stripes, curling in from the rim of the rolling ball
+    ctx.fillStyle = skin.stripe;
     for (const ang of [-2.4, -1.75, -1.1, 2.35, 1.7]) {
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(ang) * r * 1.05, Math.sin(ang) * r * 1.05);
-      ctx.quadraticCurveTo(
-        Math.cos(ang + 0.25) * r * 0.55,
-        Math.sin(ang + 0.25) * r * 0.55,
-        Math.cos(ang + 0.5) * r * 0.28,
-        Math.sin(ang + 0.5) * r * 0.28
-      );
-      ctx.stroke();
+      const [p0, p1, p2] = [[0, 1.05], [0.25, 0.55], [0.5, 0.28]].map(([turn, out]) => ({
+        x: Math.cos(ang + turn) * r * out,
+        y: Math.sin(ang + turn) * r * out,
+      }));
+      fillStripe(ctx, (u, edge) => {
+        const v = 1 - u;
+        const dx = v * (p1.x - p0.x) + u * (p2.x - p1.x);
+        const dy = v * (p1.y - p0.y) + u * (p2.y - p1.y);
+        const w = (edge * stripeHalfWidth(u) * s) / (Math.hypot(dx, dy) || 1);
+        return {
+          x: v * v * p0.x + 2 * v * u * p1.x + u * u * p2.x - dy * w,
+          y: v * v * p0.y + 2 * v * u * p1.y + u * u * p2.y + dx * w,
+        };
+      });
     }
   } else if (skin.pattern === 'tuxedo' || skin.pattern === 'fox') {
     ctx.beginPath();

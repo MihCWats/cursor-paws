@@ -326,6 +326,7 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
   const headW   = toWorld(headBase);
   const collarW = toWorld(collarL);
   const crownW  = toWorld(crownL);
+  const backW   = toWorld(vec3(midL.x, midL.y + 10, midL.z)); // straight up from the middle of the spine
 
   const eyeLW = toWorld(eyeLL);
   const eyeRW = toWorld(eyeRL);
@@ -353,7 +354,7 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
   const eyeRFacing = calcEyeFacing(eyeRW, eyeNormRW);
 
   return {
-    pelvisW, midW, chestW, neckW, headW, collarW, crownW,
+    pelvisW, midW, chestW, neckW, headW, collarW, crownW, backW,
     pelvisS: toScreen(pelvisW),
     midS: toScreen(midW),
     chestS: toScreen(chestW),
