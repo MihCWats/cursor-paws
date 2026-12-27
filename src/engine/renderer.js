@@ -7,7 +7,7 @@
 
 import { buildSkeleton } from './skeleton.js';
 import { lightenHex, mixHex } from './skins.js';
-import { along3, clamp, cross3, dot3, lerp, lerp3, project, smoothstep, unit3, vec3, wrapAngle } from './math3d.js';
+import { TAU, along3, clamp, cross3, dot3, lerp, lerp3, project, smoothstep, unit3, vec3, wrapAngle } from './math3d.js';
 
 function drawCapsule(ctx, x1, y1, r1, x2, y2, r2, fillStyle) {
   const dx = x2 - x1;
@@ -1181,7 +1181,7 @@ export function renderCat(ctx, pose, skin, options) {
 
   // ==================== PASS 3: LAYERED FX ====================
   if (showFx) {
-    renderCatFx(ctx, pose, skel, skin);
+    renderCatFx(ctx, pose, skel, skin, outline);
   }
 
   ctx.restore();
@@ -1574,37 +1574,46 @@ function drawSantaHat(ctx, skel, s, head) {
   drawPomOverTrim(ctx, hat, s);
 }
 
-function renderCatFx(ctx, pose, skel, skin) {
+/** Three soft Zs that leave the sleeping head one after another, sway up like bubbles and fade away. */
+function drawSnooze(ctx, head, s, time, strength, outline) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (let i = 0; i < 3; i++) {
+    const age = (time * 0.3 + i / 3) % 1;
+    const sway = Math.sin(age * TAU * 0.9 + i * 1.3);
+    const size = 5.2 * lerp(0.5, 1, smoothstep(0, 0.75, age)) * s;
+    ctx.save();
+    ctx.globalAlpha = strength * smoothstep(0, 0.16, age) * (1 - smoothstep(0.62, 1, age));
+    ctx.translate(head.x + (9 + age * 19 + sway * 2.4) * s, head.y - (11 + 40 * age ** 0.9) * s);
+    ctx.rotate(0.1 + sway * 0.2);
+    // A colour of its own that shows on light and dark alike, so it needs no border
+    const blue = ctx.createLinearGradient(0, -size, 0, size);
+    blue.addColorStop(0, '#9aace9');
+    blue.addColorStop(1, '#6579c9');
+    ctx.beginPath();
+    ctx.moveTo(-size * 0.66, -size * 0.74);
+    ctx.lineTo(size * 0.66, -size * 0.74);
+    ctx.lineTo(-size * 0.66, size * 0.74);
+    ctx.lineTo(size * 0.66, size * 0.74);
+    if (outline) {
+      ctx.lineWidth = size * 0.52 + outline;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+    }
+    ctx.lineWidth = size * 0.52;
+    ctx.strokeStyle = blue;
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function renderCatFx(ctx, pose, skel, skin, outline) {
   const s = skel.scale;
   const t = pose.fx.time || 0;
 
-  // Floating Zz particles when sleeping
-  if (pose.fx.zzz > 0.05) {
-    ctx.save();
-    const fontSize = Math.max(12, Math.round(13.5 * s));
-    ctx.font = `800 ${fontSize}px Figtree, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    for (let i = 0; i < 3; i++) {
-      const phase = ((t * 0.42 + i / 3) % 1);
-      const alpha = Math.sin(phase * Math.PI) * pose.fx.zzz;
-      const zx = skel.headS.x + (10 + phase * 14 + Math.sin(phase * 6) * 3) * s;
-      const zy = skel.headS.y - (11 + phase * 28) * s;
-      const sc = 0.7 + phase * 0.62;
-      ctx.save();
-      ctx.translate(zx, zy);
-      ctx.scale(sc, sc);
-      ctx.globalAlpha = clamp(alpha * 1.15, 0, 1);
-      ctx.lineWidth = Math.max(3, 3.2 * s);
-      ctx.lineJoin = 'round';
-      ctx.strokeStyle = '#ffffff';
-      ctx.strokeText(i === 1 ? 'z' : 'Z', 0, 0);
-      ctx.fillStyle = '#524f47';
-      ctx.fillText(i === 1 ? 'z' : 'Z', 0, 0);
-      ctx.restore();
-    }
-    ctx.restore();
-  }
+  if (pose.fx.zzz > 0.05) drawSnooze(ctx, skel.headS, s, t, pose.fx.zzz, outline);
 
   // Comic voice speech bubble ("MEOW!", "YIP!", "WOOF!", "GRR!", "SQUEAK!")
   if (pose.fx.meow > 0.05) {
