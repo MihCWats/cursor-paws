@@ -44,7 +44,8 @@ const synth = new CatSynth();
 // Restore persisted preferences immediately on launch
 // Fresh installs default to: Orange Tabby, Red Laser Dot, Big (145%), Sound OFF
 const saved = loadSavedPrefs();
-let skin = normalizeSkin(saved?.skin || getSkin('marmalade'));
+// Up to 2.0.1 the whole character was saved, colours included. Only its id counts, so it always has its current look.
+let skin = normalizeSkin(getSkin(saved?.skinId || saved?.skin?.id));
 let scale = typeof saved?.scale === 'number' ? saved.scale : 1.45;
 let stickerOutline = typeof saved?.outline === 'boolean' ? saved.outline : false;
 let petShadow = typeof saved?.shadow === 'boolean' ? saved.shadow : false;
@@ -293,7 +294,7 @@ let lastRollSound = 0;
 
 function persistCurrentPrefs() {
   savePrefs({
-    skin,
+    skinId: skin.id,
     scale,
     sound: synth.enabled,
     volume: synth.volume,
