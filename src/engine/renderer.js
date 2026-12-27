@@ -1081,21 +1081,31 @@ function renderCatFx(ctx, pose, skel, skin) {
   }
 
   // Crisp radial paw tap impact ticks!
-  if (pose.fx.swatL > 0.05) drawImpactTicks(ctx, skel.legs.FL.pawS, s, pose.fx.swatL);
-  if (pose.fx.swatR > 0.05) drawImpactTicks(ctx, skel.legs.FR.pawS, s, pose.fx.swatR);
+  const { swatL, swatR } = pose.fx;
+  if (swatL > 0.05 || swatR > 0.05) {
+    // One shared burst between the paws when both land together
+    const l = skel.legs.FL.pawS;
+    const r = skel.legs.FR.pawS;
+    const w = swatR / (swatL + swatR);
+    drawImpactTicks(ctx, { x: lerp(l.x, r.x, w), y: lerp(l.y, r.y, w) }, s, Math.max(swatL, swatR), skel.totalYaw);
+  }
 }
 
-function drawImpactTicks(ctx, pt, s, alpha) {
+// Little motion ticks that burst out of the floor ahead of a landing paw and drift outward as they fade
+function drawImpactTicks(ctx, pt, s, alpha, yaw) {
+  const inner = (6.2 + (1 - alpha) * 3.2) * s;
+  const outer = inner + (1.6 + alpha * 2.8) * s;
   ctx.save();
   ctx.globalAlpha = alpha * 0.85;
   ctx.strokeStyle = '#3a362f';
   ctx.lineWidth = 1.6 * s;
   ctx.lineCap = 'round';
-  for (let i = 0; i < 4; i++) {
-    const a = 0.7 + i * 0.55;
+  for (let i = -1; i <= 1; i++) {
+    const dx = Math.cos(yaw + i * 0.62);
+    const dy = Math.sin(yaw + i * 0.62) * 0.7; // flattened onto the floor plane
     ctx.beginPath();
-    ctx.moveTo(pt.x + Math.cos(a) * 6.5 * s, pt.y + Math.sin(a) * 6.5 * s);
-    ctx.lineTo(pt.x + Math.cos(a) * 10.5 * s, pt.y + Math.sin(a) * 10.5 * s);
+    ctx.moveTo(pt.x + dx * inner, pt.y + dy * inner);
+    ctx.lineTo(pt.x + dx * outer, pt.y + dy * outer);
     ctx.stroke();
   }
   ctx.restore();

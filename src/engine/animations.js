@@ -1,7 +1,63 @@
 // Procedural skeletal animation clips with exact durations and pose evaluators
 
 import { createBasePose } from './skeleton.js';
-import { TAU, clamp, lerp, smoothstep, easeInOutCubic, easeOutBack } from './math3d.js';
+import {
+  TAU, clamp, lerp, smoothstep, easeInOutCubic, easeOutBack, easeOutCubic, rotX, rotY, rotZ,
+} from './math3d.js';
+
+// Piecewise-eased track. `stops` = [[u, value, ease = smoothstep], ...] sorted by u, where `ease`
+// shapes the segment that ends at that stop (anticipation, snap, hold and settle each get their own).
+const smooth = (t) => smoothstep(0, 1, t);
+const pounce = (t) => t * t; // accelerates all the way into the floor
+function track(u, stops) {
+  if (u <= stops[0][0]) return stops[0][1];
+  for (let i = 1; i < stops.length; i++) {
+    const [u1, v1, ease = smooth] = stops[i];
+    if (u <= u1) {
+      const [u0, v0] = stops[i - 1];
+      return lerp(v0, v1, ease((u - u0) / (u1 - u0)));
+    }
+  }
+  return stops[stops.length - 1][1];
+}
+
+const PAW_Y = 2.8; // paw centre height when resting on the floor
+const BODY_PIVOT_Y = 15.5; // must match the pivot in buildSkeleton()
+
+// Pins a paw to a floor-space target no matter how the body bobs, leans or squashes, by undoing the
+// body transform buildSkeleton() applies. Call it after the pose's body values are final.
+function placePaw(p, key, x, y, z) {
+  let v = rotY({ x, y, z }, -p.bodyYawOffset);
+  v = { x: v.x - p.bodyOffset.x, y: v.y - p.bodyOffset.y - BODY_PIVOT_Y, z: v.z - p.bodyOffset.z };
+  v = rotX(rotZ(v, -p.bodyPitch), -p.bodyRoll);
+  p.legs[key].paw = {
+    x: v.x / p.stretchX,
+    y: (v.y + BODY_PIVOT_Y) / p.squashY,
+    z: v.z / (1 + (1 - p.squashY) * 0.32),
+  };
+}
+
+// Stride geometry per gait. `duty` is the share of the cycle a paw spends on the floor.
+function gaitShape(clipId, intensity) {
+  return clipId === 'run'
+    ? { stride: lerp(12.4, 15.2, intensity), duty: 0.34, lift: lerp(5.0, 6.6, intensity) }
+    : { stride: lerp(6.4, 9.8, intensity), duty: lerp(0.62, 0.54, intensity), lift: lerp(3.6, 5.6, intensity) };
+}
+
+/** Floor distance (in rig units) covered by one full gait cycle; drives cadence so paws never skate. */
+export function gaitCycleLength(clipId, intensity) {
+  const g = gaitShape(clipId, intensity);
+  return (2 * g.stride) / g.duty;
+}
+
+// Paw offset at `phase`: glides straight back while planted, then swings forward in a soft arc.
+function footfall(phase, g) {
+  const f = ((phase % 1) + 1) % 1;
+  if (f < g.duty) return { x: g.stride * (1 - (2 * f) / g.duty), y: 0, swing: 0 };
+  const t = (f - g.duty) / (1 - g.duty);
+  const arc = Math.sin(Math.PI * Math.pow(t, 0.82)); // peels off quickly, sets down gently
+  return { x: g.stride * (2 * smoothstep(0, 1, t) - 1), y: arc * g.lift, swing: arc };
+}
 
 export const CLIPS = [
   { id: 'idle',        name: 'Idle',          frames: 32, duration: 4.0,  loop: true  },
@@ -122,11 +178,15 @@ function applySleepCurl(p, w, breathPhase = 0, curlDir = 1) {
 
 /**
  * Evaluates a clip at normalized progress `u` in [0, 1] (and optional continuous time `t`).
+ * `opts.intensity` (0..1) and `opts.strideScale` shape walk/run; `opts.reach` is how far ahead
+ * (in rig units) a paw press lands.
  */
-export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1) {
+export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1, opts = {}) {
   const p = createBasePose();
   const c = getClip(clipId);
   const t = continuousTime || u * c.duration;
+  // How energetic a gait reads (0 = slow creep, 1 = full stride)
+  const intensity = clamp(opts.intensity ?? 0.7, 0, 1);
   p.fx.time = t;
 
   switch (clipId) {
@@ -149,68 +209,73 @@ export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1) {
 
     case 'walk': {
       const a = u * TAU;
-      const stride = 8.4;
-      const lift = 5.4;
+      const g = gaitShape('walk', intensity);
+      g.stride *= opts.strideScale ?? 1;
 
-      // Diagonal pairs: FL+BR in phase, FR+BL shifted by PI
-      const step = (leg, baseX, baseZ, phase) => {
-        const s = Math.sin(phase);
-        const c2 = Math.cos(phase);
-        leg.paw.x = baseX + s * stride;
-        leg.paw.y = 2.8 + Math.max(0, c2) * lift;
-        leg.paw.z = baseZ;
-        leg.kneeBias.x = (baseX > 0 ? 1.4 : -1.6) + Math.max(0, c2) * 1.6;
-      };
+      // Hips lead and shoulders follow: a relaxed four-beat stroll that tightens into a trot as it speeds up
+      const lag = lerp(0.32, 0.45, intensity);
+      const phase = { BL: u, BR: u + 0.5, FL: u + lag, FR: u + lag + 0.5 };
 
-      step(p.legs.FL, 8.6, -4.4, a);
-      step(p.legs.BR, -9.4, 4.7, a + 0.25);
-      step(p.legs.FR, 8.6, 4.4, a + Math.PI);
-      step(p.legs.BL, -9.4, -4.7, a + Math.PI + 0.25);
+      // The body dips as each pair of paws lands and rises as it passes over them
+      const bounce = Math.cos(a * 2 - 0.9);
+      const side = Math.sin(a + 0.35);
+      p.bodyOffset.x = Math.sin(a * 2) * 0.35;
+      p.bodyOffset.y = lerp(0.35, 0.95, intensity) * bounce;
+      p.bodyOffset.z = side * lerp(0.9, 0.5, intensity);
+      p.bodyRoll = side * lerp(0.075, 0.055, intensity);
+      p.bodyPitch = Math.sin(a * 2 + 0.4) * 0.028;
+      p.pelvisY += Math.sin(a * 2 + 0.6) * 0.5;
+      p.chestY -= Math.sin(a * 2 + 0.6) * 0.45;
 
-      const bob = Math.abs(Math.sin(a)) * 1.35;
-      p.bodyOffset.y = bob;
-      p.bodyRoll = Math.sin(a) * 0.065;
-      p.bodyPitch = Math.cos(a * 2) * 0.03;
-      p.headOffset.y = -bob * 0.35;
-      p.headYaw = Math.sin(a) * 0.06;
-      p.tailBasePitch = 0.78 + Math.sin(a * 2) * 0.07;
-      p.tailWaveAmp = 0.26;
-      p.tailWavePhase = a * 2;
+      // The head stays steadier than the body, with a gentle nod a beat behind it
+      p.headOffset.x = lerp(0, 0.9, intensity);
+      p.headOffset.y = -p.bodyOffset.y * 0.55 + Math.sin(a * 2 - 1.5) * 0.35;
+      p.headOffset.z = -p.bodyOffset.z * 0.5;
+      p.headRoll = -p.bodyRoll * 0.7;
+      p.headYaw = Math.sin(a - 0.4) * 0.05;
+
+      p.tailBasePitch = lerp(0.92, 0.74, intensity) + Math.sin(a * 2 - 0.8) * 0.06;
+      p.tailWaveAmp = 0.24;
+      p.tailWavePhase = a;
+
+      const rest = { FL: [8.6, -4.0], FR: [8.6, 4.0], BL: [-9.2, -4.3], BR: [-9.2, 4.3] };
+      for (const k of ['FL', 'FR', 'BL', 'BR']) {
+        const f = footfall(phase[k], g);
+        placePaw(p, k, rest[k][0] + f.x, PAW_Y + f.y, rest[k][1]);
+        p.legs[k].kneeBias.x = (rest[k][0] > 0 ? 0.8 : -1.4) + f.swing * 1.8;
+      }
       break;
     }
 
     case 'run': {
       const a = u * TAU;
-      const stride = 12.6;
-      const lift = 7.5;
+      const g = gaitShape('run', intensity);
 
-      // Bounding gallop: front pair slightly staggered, back pair opposite
-      const gall = (leg, baseX, baseZ, phase) => {
-        const s = Math.sin(phase);
-        const c2 = Math.cos(phase);
-        leg.paw.x = baseX + s * stride;
-        leg.paw.y = 2.8 + Math.max(0, c2) * lift;
-        leg.paw.z = baseZ;
-      };
+      // Bounding gallop: hind paws push off, a long stretched leap, front paws catch, then a tight gather
+      const phase = { BL: u, BR: u + 0.07, FL: u + 0.48, FR: u + 0.57 };
+      const reach = Math.cos(a - TAU * 0.45); // 1 = fully stretched, -1 = fully gathered
+      const airborne = 0.5 + 0.5 * Math.cos(a * 2 - TAU * 0.9);
 
-      gall(p.legs.FL, 9.2, -4.4, a);
-      gall(p.legs.FR, 9.2, 4.4, a + 0.45);
-      gall(p.legs.BL, -9.8, -4.6, a + Math.PI);
-      gall(p.legs.BR, -9.8, 4.6, a + Math.PI + 0.45);
+      p.bodyOffset.y = airborne * lerp(2.6, 4.4, intensity) - 0.8;
+      p.bodyPitch = Math.cos(a - TAU * 0.36) * lerp(0.10, 0.15, intensity);
+      p.archY = -reach * 2.0;
+      p.stretchX = 1.04 + reach * lerp(0.06, 0.10, intensity);
+      p.squashY = 0.97 - reach * 0.045;
 
-      const hop = Math.max(0, Math.sin(a + 0.4)) * 4.8;
-      p.bodyOffset.y = hop;
-      p.bodyPitch = Math.sin(a) * 0.16;
-      p.archY = -Math.sin(a) * 2.2;
-      p.stretchX = 1.06 + Math.cos(a) * 0.07;
-      p.squashY = 0.96 - Math.cos(a) * 0.05;
-      p.headOffset.x = 1.6;
-      p.headPitch = -p.bodyPitch * 0.75;
-      p.earFlatten = 0.42;
-      p.tailBasePitch = 0.18 + Math.sin(a) * 0.15;
+      p.headOffset.x = 1.6 + reach * 0.8;
+      p.headOffset.y = -p.bodyOffset.y * 0.3;
+      p.headPitch = -p.bodyPitch * 0.8;
+      p.earFlatten = lerp(0.24, 0.46, intensity);
+      p.tailBasePitch = lerp(0.34, 0.16, intensity) - Math.cos(a - TAU * 0.5) * 0.14;
       p.tailCurlPitch = 0.03;
-      p.tailWaveAmp = 0.14;
-      p.tailWavePhase = a * 2;
+      p.tailWaveAmp = 0.12;
+      p.tailWavePhase = a;
+
+      const rest = { FL: [9.0, -3.8], FR: [9.0, 3.8], BL: [-8.6, -4.0], BR: [-8.6, 4.0] };
+      for (const k of ['FL', 'FR', 'BL', 'BR']) {
+        const f = footfall(phase[k], g);
+        placePaw(p, k, rest[k][0] + f.x, PAW_Y + f.y, rest[k][1]);
+      }
       break;
     }
 
@@ -251,89 +316,83 @@ export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1) {
       break;
     }
 
-    case 'leftPaw': {
-      // Anticipate (0..0.28), swipe forward/down (0.28..0.62), recover (0.62..1)
-      const wind = smoothstep(0, 0.28, u) * (1 - smoothstep(0.28, 0.42, u));
-      const strike = Math.sin(smoothstep(0.24, 0.72, u) * Math.PI);
-      const recover = 1 - smoothstep(0.65, 1.0, u);
-      const lift = Math.max(wind * 0.85, strike);
-
-      p.bodyPitch = lift * 0.16;
-      p.bodyYawOffset = -wind * 0.16 + strike * 0.22;
-      p.headYaw = strike * 0.16;
-      p.headPitch = -strike * 0.08;
-      p.earFlatten = strike * 0.25;
-
-      p.legs.FL.paw.x = 9.5 - wind * 3.2 + strike * 11.5;
-      p.legs.FL.paw.y = 3.3 + wind * 10.5 + strike * 9.0;
-      p.legs.FL.paw.z = -4.8 + strike * 2.6;
-      p.legs.FL.kneeBias.x = 2.8 * lift;
-
-      p.tailBasePitch = 0.85 + lift * 0.2;
-      p.tailWaveAmp = 0.22;
-      p.tailWavePhase = u * TAU * 1.5;
-      p.fx.swatL = strike * recover;
-      break;
-    }
-
+    case 'leftPaw':
     case 'rightPaw': {
-      const wind = smoothstep(0, 0.28, u) * (1 - smoothstep(0.28, 0.42, u));
-      const strike = Math.sin(smoothstep(0.24, 0.72, u) * Math.PI);
-      const recover = 1 - smoothstep(0.65, 1.0, u);
-      const lift = Math.max(wind * 0.85, strike);
+      // Rear back with the paw cocked by the cheek, pounce forward onto it, hold the lean, spring upright
+      const left = clipId === 'leftPaw';
+      const sgn = left ? -1 : 1;
+      const paw = left ? 'FL' : 'FR';
+      const other = left ? 'FR' : 'FL';
+      const reach = opts.reach ?? 25;
+      const beat = (wind, hit, hold) => track(u, [
+        [0, 0], [0.24, wind, easeOutCubic], [0.30, wind * 1.08], [0.43, hit, pounce], [0.61, hold], [0.96, 0, easeOutBack],
+      ]);
 
-      p.bodyPitch = lift * 0.16;
-      p.bodyYawOffset = wind * 0.16 - strike * 0.22;
-      p.headYaw = -strike * 0.16;
-      p.headPitch = -strike * 0.08;
-      p.earFlatten = strike * 0.25;
+      p.bodyPitch = beat(0.32, -0.21, -0.17);
+      p.bodyRoll = beat(-0.11, 0.13, 0.10) * sgn;
+      p.bodyOffset.x = beat(-2.8, 5.6, 5.0);
+      p.bodyOffset.y = beat(0.8, -1.8, -1.4);
+      p.chestY += beat(0.8, -2.8, -2.2);
+      p.squashY = 1 + beat(0.03, -0.07, -0.03);
+      p.stretchX = 1 + beat(-0.03, 0.07, 0.04);
 
-      p.legs.FR.paw.x = 9.5 - wind * 3.2 + strike * 11.5;
-      p.legs.FR.paw.y = 3.3 + wind * 10.5 + strike * 9.0;
-      p.legs.FR.paw.z = 4.8 - strike * 2.6;
-      p.legs.FR.kneeBias.x = 2.8 * lift;
-
-      p.tailBasePitch = 0.85 + lift * 0.2;
+      p.headOffset.x = beat(-0.6, 1.8, 1.4);
+      p.headPitch = beat(-0.16, 0.10, 0.10);
+      p.headRoll = beat(0.10, -0.12, -0.10) * sgn;
+      p.earFlatten = track(u, [[0, 0], [0.30, 0], [0.43, 0.42, pounce], [0.85, 0]]);
+      p.eyeMood = u > 0.08 && u < 0.62 ? 'wide' : 'normal';
+      p.tailBasePitch = 0.80 + beat(-0.22, 0.30, 0.24);
       p.tailWaveAmp = 0.22;
-      p.tailWavePhase = u * TAU * 1.5;
-      p.fx.swatR = strike * recover;
+      p.tailWavePhase = u * TAU * 1.2;
+
+      placePaw(p, 'BL', -9.4, PAW_Y, -4.7);
+      placePaw(p, 'BR', -9.4, PAW_Y, 4.7);
+      placePaw(p, other, 8.6, PAW_Y, -4.4 * sgn);
+      placePaw(p, paw,
+        track(u, [[0, 8.6], [0.24, 12.5, easeOutCubic], [0.30, 12.0], [0.43, reach, pounce], [0.61, reach - 0.6], [0.88, 8.6]]),
+        track(u, [[0, PAW_Y], [0.24, 20.0, easeOutCubic], [0.30, 21.0], [0.43, PAW_Y, pounce], [0.61, PAW_Y], [0.74, 4.6], [0.88, PAW_Y]]),
+        sgn * track(u, [[0, 4.4], [0.24, 6.4, easeOutCubic], [0.30, 6.4], [0.43, 1.8, pounce], [0.61, 1.8], [0.88, 4.4]]));
+      p.legs[paw].kneeBias = { x: beat(2.6, 0.4, 0.4), y: beat(-2.2, 0.8, 0.6), z: 0.3 * sgn };
+
+      p.fx[left ? 'swatL' : 'swatR'] = track(u, [[0, 0], [0.40, 0], [0.44, 1], [0.54, 0.85], [0.73, 0]]);
       break;
     }
 
     case 'bothPaws': {
-      // Phase 1 (0..0.46): Big wide bear-hug rear-up with both paws stretched wide open!
-      // Phase 2 (0.46..0.76): Snappy inward & downward double-paw slap!
-      // Phase 3 (0.76..1.0): Bouncy settle back to standing.
-      const hug = smoothstep(0.0, 0.36, u) * (1 - smoothstep(0.42, 0.66, u));
-      const slap = smoothstep(0.42, 0.64, u) * (1 - smoothstep(0.76, 1.0, u));
-      const impact = Math.sin(smoothstep(0.56, 0.80, u) * Math.PI);
+      // Rear right up on the haunches with arms flung wide, then flop onto both front paws
+      const reach = opts.reach ?? 25;
+      const beat = (wind, hit, hold) => track(u, [
+        [0, 0], [0.28, wind, easeOutCubic], [0.35, wind * 1.06], [0.48, hit, pounce], [0.65, hold], [0.97, 0, easeOutBack],
+      ]);
 
-      p.pelvisY = lerp(16.8, 12.6, hug);
-      p.chestY = lerp(18.6, 21.8, hug) - impact * 3.0;
-      p.bodyOffset.y = hug * 3.2 - impact * 1.4;
-      p.bodyPitch = hug * 0.48 - impact * 0.16;
-      p.squashY = 1 + hug * 0.06 - impact * 0.14;
-      p.stretchX = 1 + impact * 0.10;
-      p.headPitch = -hug * 0.14 + impact * 0.12;
-      p.eyeMood = hug > 0.25 || slap > 0.25 ? 'wide' : 'normal';
+      p.bodyPitch = beat(0.62, -0.25, -0.20);
+      p.bodyOffset.x = beat(-3.4, 6.2, 5.4);
+      p.bodyOffset.y = beat(3.4, -2.2, -1.7);
+      p.chestY += beat(1.4, -3.4, -2.6);
+      p.squashY = 1 + beat(0.05, -0.11, -0.05);
+      p.stretchX = 1 + beat(-0.03, 0.09, 0.05);
 
-      for (const side of ['FL', 'FR']) {
-        const sgn = side === 'FL' ? -1 : 1;
-        // Wide open bear-hug reach -> sweep inward & slap down onto floor
-        const wideZ = sgn * lerp(4.4, 10.2, hug);
-        const slapZ = sgn * 3.4;
-        p.legs[side].paw.x = lerp(8.6, 13.4, hug) + slap * 4.8;
-        p.legs[side].paw.y = lerp(2.8, 18.8, hug) * (1 - slap * 0.88) + 2.8 * (slap * 0.88);
-        p.legs[side].paw.z = lerp(wideZ, slapZ, slap);
-        p.legs[side].kneeBias.z = sgn * hug * 2.4;
-        p.legs[side].kneeBias.x = hug * 1.8 + slap * 1.4;
+      p.headOffset.x = beat(-0.8, 1.8, 1.4);
+      p.headPitch = beat(-0.34, 0.14, 0.13);
+      p.earFlatten = track(u, [[0, 0], [0.35, 0], [0.48, 0.5, pounce], [0.88, 0]]);
+      p.eyeMood = u > 0.08 && u < 0.66 ? 'wide' : 'normal';
+      p.tailBasePitch = 0.80 + beat(-0.30, 0.36, 0.28);
+      p.tailWaveAmp = 0.24;
+      p.tailWavePhase = u * TAU * 1.4;
+
+      placePaw(p, 'BL', -9.4, PAW_Y, -5.0);
+      placePaw(p, 'BR', -9.4, PAW_Y, 5.0);
+      for (const [k, sgn] of [['FL', -1], ['FR', 1]]) {
+        placePaw(p, k,
+          track(u, [[0, 8.6], [0.28, 10.5, easeOutCubic], [0.35, 10.0], [0.48, reach, pounce], [0.65, reach - 0.6], [0.90, 8.6]]),
+          track(u, [[0, PAW_Y], [0.28, 25.0, easeOutCubic], [0.35, 26.5], [0.48, PAW_Y, pounce], [0.65, PAW_Y], [0.77, 4.4], [0.90, PAW_Y]]),
+          sgn * track(u, [[0, 4.4], [0.28, 11.5, easeOutCubic], [0.35, 12.0], [0.48, 3.6, pounce], [0.65, 3.6], [0.90, 4.4]]));
+        p.legs[k].kneeBias = { x: beat(1.4, 0.4, 0.4), y: beat(-1.6, 0.8, 0.6), z: sgn * (0.3 + Math.max(0, beat(2.0, 0, 0))) };
       }
 
-      p.tailBasePitch = 0.94 + hug * 0.16;
-      p.tailWaveAmp = 0.28;
-      p.tailWavePhase = u * TAU * 2;
-      p.fx.swatL = impact;
-      p.fx.swatR = impact;
+      const thump = track(u, [[0, 0], [0.45, 0], [0.49, 1], [0.59, 0.85], [0.78, 0]]);
+      p.fx.swatL = thump;
+      p.fx.swatR = thump;
       break;
     }
 

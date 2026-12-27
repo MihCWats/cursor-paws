@@ -4,10 +4,10 @@
 
 import { getSkin, normalizeSkin } from './engine/skins.js';
 import { createBasePose, lerpPose } from './engine/skeleton.js';
-import { evaluateClip, getClip } from './engine/animations.js';
+import { evaluateClip, gaitCycleLength, getClip } from './engine/animations.js';
 import { renderCat } from './engine/renderer.js';
 import { drawCharacterPawCursor } from './engine/paw_cursor.js';
-import { TAU, clamp, lerp, lerpAngle, wrapAngle, easeInOutCubic } from './engine/math3d.js';
+import { TAU, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic } from './engine/math3d.js';
 import { CatSynth } from './audio/synth.js';
 
 const CANONICAL_FALL_YAW = Math.PI * 0.32;
@@ -88,8 +88,64 @@ const cat = {
   rollPhase: 0,
   dragging: false,
   primeTell: null, // { type: 'dizzy' | 'purr', timer: seconds }
+  following: false,
+  gaitPhase: 0,
+  gaitRun: 0, // 0 = walking, 1 = running, in between while changing gait
+  fadeFrom: null, // pose being crossfaded out of when a crisp clip starts
+  fadeTime: 0,
+  posedClip: 'idle',
   pose: createBasePose(),
 };
+
+const PAW_CLIPS = new Set(['leftPaw', 'rightPaw', 'bothPaws']);
+
+/**
+ * Walk/run pose for the current velocity. Steps are paced by the floor distance actually covered, so
+ * paws stay planted instead of skating, and stride length grows with speed before breaking into a run.
+ */
+function evaluateGait(dt, renderScale, now) {
+  const pace = Math.hypot(cat.vx, cat.vy) / renderScale; // relative to body size, so tiny pets run sooner
+  // Up/down travel is foreshortened by the camera, so the same pixels need more steps
+  const floorSpeed = Math.hypot(cat.vx, cat.vy * 1.5) / renderScale;
+  const wantsRun = pace > (cat.gaitRun > 0.5 ? 118 : 148);
+  if (cat.posedClip !== 'walk' && cat.posedClip !== 'run') cat.gaitRun = wantsRun ? 1 : 0;
+  cat.gaitRun = clamp(cat.gaitRun + (wantsRun ? dt : -dt) * 8, 0, 1);
+
+  const runW = smoothstep(0, 1, cat.gaitRun);
+  const walkI = clamp((pace - 24) / 110, 0, 1);
+  const runI = clamp((pace - 130) / 270, 0, 1);
+  const cycle = lerp(gaitCycleLength('walk', walkI), gaitCycleLength('run', runI), runW);
+  cat.gaitPhase = (cat.gaitPhase + Math.min(6, floorSpeed / cycle) * dt) % 1;
+
+  const pose = (clip, intensity) => evaluateClip(clip, cat.gaitPhase, now * 0.001, cat.sleepCurlDir, { intensity });
+  if (runW <= 0) return pose('walk', walkI);
+  if (runW >= 1) return pose('run', runI);
+  return lerpPose(pose('walk', walkI), pose('run', runI), runW);
+}
+
+/**
+ * Moves the displayed pose to `evaluated`. Gaits and paw presses crossfade in briefly and are then
+ * shown exactly, since continuous smoothing would swallow quick steps and strikes; slower clips ease in.
+ */
+function applyPose(clip, evaluated, dt, now) {
+  const isPaw = PAW_CLIPS.has(clip);
+  if (isPaw || clip === 'walk' || clip === 'run') {
+    const sameGait = !isPaw && (cat.posedClip === 'walk' || cat.posedClip === 'run');
+    if (clip !== cat.posedClip && !sameGait) {
+      cat.fadeFrom = cat.pose;
+      cat.fadeTime = 0;
+    }
+    cat.fadeTime += dt;
+    const w = cat.fadeFrom ? smoothstep(0, isPaw ? 0.07 : 0.14, cat.fadeTime) : 1;
+    cat.pose = w < 1 ? lerpPose(cat.fadeFrom, evaluated, w) : evaluated;
+    if (w >= 1) cat.fadeFrom = null;
+  } else {
+    cat.fadeFrom = null;
+    cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-(clip === 'roll' ? 22 : 13) * dt));
+  }
+  cat.posedClip = clip;
+  cat.pose.fx.time = now * 0.001;
+}
 
 // Dirty bounding rects keep transparent compositing feather-light!
 let prevCatRect = null;
@@ -247,6 +303,7 @@ resize();
 function triggerOneShot(clipId) {
   cat.oneShot = clipId;
   cat.oneShotTime = 0;
+  cat.posedClip = null; // crossfade from wherever the body is now, even when re-triggering the same clip
   cat.idleSeconds = 0;
   // Lock theatrical poses to guaranteed camera-friendly hero angles:
   // - Purr / Meow: smoothly face directly toward the user!
@@ -767,11 +824,7 @@ function loop(now) {
     }
 
     cat.clip = 'run';
-    cat.clipTime += dt * 1.95;
-    const runU = (cat.clipTime / getClip('run').duration) % 1;
-    const evaluated = evaluateClip('run', runU, now * 0.001, cat.sleepCurlDir);
-    cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-18 * dt));
-    cat.pose.fx.time = now * 0.001;
+    applyPose('run', evaluateGait(dt, renderScale, now), dt, now);
 
     renderCat(ctx, cat.pose, skin, {
       x: cat.x,
@@ -809,6 +862,9 @@ function loop(now) {
     Math.hypot(pointer.x - cat.sleepAnchor.x, pointer.y - cat.sleepAnchor.y) < WAKE_MOVE_DIST;
 
   const canMove = !isRestingAsleep && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
+  const isPressing = PAW_CLIPS.has(cat.oneShot);
+  // A little slack before setting off again, so tiny pointer jitters don't cause stutter-steps
+  cat.following = canMove && !cat.dragging && dist > stopRadius + (cat.following ? 0 : 7 * scale);
   let speed = 0;
 
   if (cat.dragging) {
@@ -836,17 +892,22 @@ function loop(now) {
     cat.vy = (cat.y - prevY) / Math.max(0.008, dt);
     speed = Math.hypot(cat.vx, cat.vy);
     cat.idleSeconds = 0;
-  } else if (canMove && dist > stopRadius) {
+  } else if (cat.following) {
     // Adjustable pursuit speed: Normal (1.0x) boosted +20% with Chill/Fast/Turbo scaling proportionally!
     const spdMult = clamp(followSpeed || 1.0, 0.5, 2.4) * 1.2;
-    const desired = clamp((dist - stopRadius) * 6.4 * spdMult, 140 * spdMult, 700 * spdMult);
+    // Low floor so the pet settles into the pointer's own pace, from a slow stroll to a full sprint
+    let desired = clamp((dist - stopRadius) * 6.4 * spdMult, 46 * spdMult, 700 * spdMult);
+    // Plant the feet to press when already close; keep chasing if the pointer is still far away
+    if (isPressing) desired *= clamp((dist - stopRadius) / (150 * scale), 0, 1);
     const blendV = 1 - Math.exp(-15 * Math.min(1.6, spdMult) * dt);
     cat.vx = lerp(cat.vx, (dx / dist) * desired, blendV);
     cat.vy = lerp(cat.vy, (dy / dist) * desired, blendV);
     cat.x += cat.vx * dt;
     cat.y += cat.vy * dt;
     speed = Math.hypot(cat.vx, cat.vy);
-    cat.yaw = lerpAngle(cat.yaw, Math.atan2(cat.vy, cat.vx), 1 - Math.exp(-17 * Math.min(1.6, spdMult) * dt));
+    if (!isPressing) {
+      cat.yaw = lerpAngle(cat.yaw, Math.atan2(cat.vy, cat.vx), 1 - Math.exp(-17 * Math.min(1.6, spdMult) * dt));
+    }
     cat.idleSeconds = 0;
   } else {
     const damp = Math.exp(-14 * dt);
@@ -864,7 +925,10 @@ function loop(now) {
   // 2) Before Sitting / Lying Down / Sleeping -> turn ONCE to the matching 3/4 front angle
   //    (+0.28*PI right or +0.72*PI left) so Sit melts directly into front-facing Sleep with ZERO second turn!
   const prevYaw = cat.yaw;
-  if (cat.oneShot && cat.oneShot !== 'spinAndFall' && cat.targetPoseYaw !== null) {
+  if (isPressing) {
+    // Turn to the pointer during the wind-up so the pounce leans right into it
+    if (dist > 10 * scale) cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-20 * dt));
+  } else if (cat.oneShot && cat.oneShot !== 'spinAndFall' && cat.targetPoseYaw !== null) {
     cat.yaw = lerpAngle(cat.yaw, cat.targetPoseYaw, 1 - Math.exp(-16 * dt));
   } else if (!cat.dragging && !cat.oneShot && speed < 18) {
     if (cat.clip === 'sit' || cat.clip === 'lieDown' || cat.clip === 'sleep' || cat.idleSeconds > 2.4) {
@@ -881,6 +945,8 @@ function loop(now) {
   // Choose clip
   let targetClip = 'idle';
   let targetU = 0;
+  let clipOpts;
+  let gaitPose = null;
 
   if (Math.abs(cat.scrollVel) > 0.14) {
     cat.rollPhase = ((cat.rollPhase + cat.scrollVel * dt) % 1 + 1) % 1;
@@ -896,6 +962,7 @@ function loop(now) {
       const spinT = easeInOutCubic(clamp(targetU / 0.38, 0, 1));
       cat.yaw = wrapAngle(cat.spinStartYaw + cat.spinTotalDelta * spinT);
     }
+    if (isPressing) clipOpts = { reach: clamp(dist / renderScale, 21, 29) }; // land on the pointer when it's in reach
     if (cat.oneShotTime >= def.duration) cat.oneShot = null;
   } else if (cat.dragging) {
     targetClip = 'drag';
@@ -903,14 +970,9 @@ function loop(now) {
     const pace = speed > 14 ? clamp(0.6 + speed / 210, 0.7, 2.8) : 0.15;
     cat.clipTime += dt * pace;
     targetU = (cat.clipTime / getClip('drag').duration) % 1;
-  } else if (speed > 235) {
-    targetClip = 'run';
-    cat.clipTime += dt * clamp(speed / 300, 0.9, 1.9);
-    targetU = (cat.clipTime / getClip('run').duration) % 1;
   } else if (speed > 24) {
-    targetClip = 'walk';
-    cat.clipTime += dt * clamp(speed / 150, 0.85, 1.75);
-    targetU = (cat.clipTime / getClip('walk').duration) % 1;
+    gaitPose = evaluateGait(dt, renderScale, now);
+    targetClip = cat.gaitRun > 0.5 ? 'run' : 'walk';
   } else {
     cat.idleSeconds += dt;
     // While turning around in place to face you before sitting, take gentle little turning steps
@@ -918,8 +980,9 @@ function loop(now) {
     if (cat.idleSeconds >= 2.4 && cat.idleSeconds < 3.45 && turnSpeed > 0.45) {
       cat.idleSeconds = Math.min(cat.idleSeconds, 3.18);
       targetClip = 'walk';
-      cat.clipTime += dt * 0.85;
-      targetU = (cat.clipTime / getClip('walk').duration) % 1;
+      cat.gaitPhase = (cat.gaitPhase + dt * 1.6) % 1;
+      targetU = cat.gaitPhase;
+      clipOpts = { intensity: 0.1, strideScale: 0.3 };
     } else if (cat.idleSeconds < 3.4) {
       targetClip = 'idle';
       cat.clipTime += dt;
@@ -941,7 +1004,7 @@ function loop(now) {
   }
 
   cat.clip = targetClip;
-  const evaluated = evaluateClip(targetClip, targetU, now * 0.001, cat.sleepCurlDir);
+  const evaluated = gaitPose || evaluateClip(targetClip, targetU, now * 0.001, cat.sleepCurlDir, clipOpts);
   if (targetClip === 'spinAndFall') {
     // cat.yaw already smoothly drives the full turn + alignment to CANONICAL_FALL_YAW!
     evaluated.bodyYawOffset = 0;
@@ -966,9 +1029,7 @@ function loop(now) {
     }
   }
 
-  const blendRate = targetClip === 'roll' || targetClip === 'leftPaw' || targetClip === 'rightPaw' ? 22 : 13;
-  cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-blendRate * dt));
-  cat.pose.fx.time = now * 0.001;
+  applyPose(targetClip, evaluated, dt, now);
 
   renderCat(ctx, cat.pose, skin, {
     x: cat.x,

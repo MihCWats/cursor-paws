@@ -23,6 +23,11 @@ export function easeInOutCubic(t) {
   return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
 }
 
+export function easeOutCubic(t) {
+  const x = clamp(t, 0, 1);
+  return 1 - Math.pow(1 - x, 3);
+}
+
 export function easeOutBack(t) {
   const c1 = 1.70158;
   const c3 = c1 + 1;
