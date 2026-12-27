@@ -578,6 +578,16 @@ function getTailRadii(tailType, s) {
   return [3.2, 3.0, 2.8, 2.7, 2.5, 2.3, 1.9].map((r) => r * s);
 }
 
+/** A long tail curled up into a tuft: too short for a ribbon, so a row of balls. */
+function drawCurledTail(ctx, pts, radii, color, tipColor = null, tipStart = 1) {
+  pts.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, radii[i], 0, Math.PI * 2);
+    ctx.fillStyle = tipColor && i / (pts.length - 1) >= tipStart ? tipColor : color;
+    ctx.fill();
+  });
+}
+
 /** A round tail: the bunny's cotton ball or the bear's stub. */
 function drawBallTail(ctx, { x, y, r }, skin, tailType) {
   const fluffy = tailType === 'puff';
@@ -622,6 +632,11 @@ export function renderCat(ctx, pose, skin, options) {
   const outline = stickerOutline ? Math.max(2.6, 4.0 * s) : 0;
 
   ctx.save();
+  if (pose.press) {
+    ctx.translate(x, y);
+    ctx.scale(1 + pose.press * 0.5, 1 - pose.press);
+    ctx.translate(-x, -y);
+  }
 
   // ==================== GROUND SHADOW ====================
   if (showShadow) {
@@ -637,18 +652,12 @@ export function renderCat(ctx, pose, skin, options) {
     ctx.fill();
   }
 
-  // ==================== SMOOTH ROUND ROLLING BALL MODE (Scroll / Roll) ====================
-  if (pose.fx.rollSpin > 0.45) {
-    renderSmoothRollBall(ctx, pose, skin, skel, x, y, s, outline, stickerOutline);
-    if (showFx) renderCatFx(ctx, pose, skel, skin);
-    ctx.restore();
-    return skel;
-  }
-
   // ==================== ANIMAL RIG GEOMETRY ====================
   const earType = skin.earType || 'cat';
   const tailType = skin.tailType || 'cat';
-  const tailRadii = getTailRadii(tailType, s);
+  const curled = pose.tailTuck || 0;
+  // Curled up, a fluffy tail is a tuft and a thin one disappears in the fur
+  const tailRadii = getTailRadii(tailType, s * (1 - (tailType === 'fluffy' ? 0.35 * curled : smoothstep(0.45, 0.95, curled))));
   const legRTop = (skin.species === 'bear' ? 4.0 : 3.4) * s;
   const legRMid = (skin.species === 'bear' ? 3.5 : 2.95) * s;
   const legRPaw = (skin.species === 'bear' ? 3.7 : 3.2) * s;
@@ -684,7 +693,8 @@ export function renderCat(ctx, pose, skin, options) {
       ctx.fillStyle = W;
       ctx.fill();
     } else {
-      drawTaperedSpline(ctx, skel.tailPointsS, outTailR, W);
+      if (curled > 0.7) drawCurledTail(ctx, skel.tailPointsS, outTailR, W);
+      else drawTaperedSpline(ctx, skel.tailPointsS, outTailR, W);
     }
 
     // Legs outline
@@ -772,7 +782,8 @@ export function renderCat(ctx, pose, skin, options) {
           };
         }
 
-        drawTaperedSpline(ctx, skel.tailPointsS, tailRadii, baseCol, tipCol, tipStart, rings);
+        if (curled > 0.7) drawCurledTail(ctx, skel.tailPointsS, tailRadii, baseCol, tipCol, tipStart);
+        else drawTaperedSpline(ctx, skel.tailPointsS, tailRadii, baseCol, tipCol, tipStart, rings);
       },
     });
   }
@@ -1210,7 +1221,8 @@ function drawKawaiiEye(ctx, spot, openAmount, mood, skin, s, gazeX = 0, timeSec 
   // Happy squinted ^ ^ or Peaceful sleepy - -
   if (openAmount < 0.2 || mood === 'sleep') {
     ctx.strokeStyle = closedEyeColor(skin);
-    ctx.lineWidth = 1.4 * s;
+    ctx.lineWidth = 1.4 * s * lerp(0.5, 1, smoothstep(0.05, 0.4, facing)); // thins out at the edge of the head
+    ctx.globalAlpha = smoothstep(0.02, 0.14, facing);
     ctx.lineCap = 'round';
     ctx.beginPath();
     if (mood === 'happy') {
@@ -1358,6 +1370,7 @@ function drawCollarCharm(ctx, skel, skin, s) {
 }
 
 function santaHat(skel, s) {
+  const aboveFloor = (p, r) => ({ ...p, y: Math.max(p.y, r * 0.8) });
   const { front, up, side } = skel.headAxes;
   const at = (p) => ({ ...project(p, skel.originX, skel.originY, s), w: p });
   // It sits a little back and to one side
@@ -1384,11 +1397,12 @@ function santaHat(skel, s) {
   for (let i = 0; i <= 20; i++) {
     const u = i / 20;
     const v = 1 - u;
-    const p = at(along3(along3(along3(vec3(), base, v * v), fold, 2 * v * u), end, u * u));
-    p.r = lerp(R + 0.2, 1.5, Math.pow(u, 0.85)) * s;
+    const r = lerp(R + 0.2, 1.5, Math.pow(u, 0.85));
+    const p = at(aboveFloor(along3(along3(along3(vec3(), base, v * v), fold, 2 * v * u), end, u * u), r));
+    p.r = r * s;
     cone.push(p);
   }
-  const pom = at(along3(along3(end, ahead, -1.4), vec3(0, -1, 0), 1.8));
+  const pom = at(aboveFloor(along3(along3(end, ahead, -1.4), vec3(0, -1, 0), 1.8), 2.7));
   pom.r = 2.7 * s;
   return { trim, cone, pom, middle: at(base).depth, fromBelow: project(top, 0, 0, 1).depth < 0 };
 }
@@ -1670,6 +1684,8 @@ function renderCatFx(ctx, pose, skel, skin) {
     ctx.restore();
   }
 
+  if (Math.abs(pose.fx.roll) > 0.05) drawRollMarks(ctx, skel, s, t, pose.fx.roll);
+
   // Crisp radial paw tap impact ticks!
   const { swatL, swatR } = pose.fx;
   if (swatL > 0.05 || swatR > 0.05) {
@@ -1679,6 +1695,54 @@ function renderCatFx(ctx, pose, skel, skin) {
     const w = swatR / (swatL + swatR);
     drawImpactTicks(ctx, { x: lerp(l.x, r.x, w), y: lerp(l.y, r.y, w) }, s, Math.max(swatL, swatR), skel.totalYaw);
   }
+}
+
+/** A fast somersault: streaks round the ball, and dust it kicks up behind it. `speed` is below 0 when it rolls backward. */
+function drawRollMarks(ctx, skel, s, t, speed) {
+  const power = Math.abs(speed);
+  const dir = Math.sign(speed);
+  const fwd = { x: Math.cos(skel.totalYaw), y: 0, z: Math.sin(skel.totalYaw) };
+  const middle = lerp3(lerp3(skel.pelvisW, skel.chestW, 0.5), skel.headW, 0.4);
+  const at = (p) => project(p, skel.originX, skel.originY, s);
+  ctx.save();
+
+  // Dust on the floor
+  const contact = { ...middle, y: 0 };
+  ctx.fillStyle = '#b9b1a4';
+  for (let i = 0; i < 4; i++) {
+    const phase = (t * 2.6 + i / 4) % 1;
+    const p = at(along3(along3(contact, fwd, -dir * (9 + phase * 17)), vec3(0, 1, 0), 1.6 + phase * (3 + (i % 2) * 3)));
+    ctx.globalAlpha = 0.5 * power * (1 - phase) * smoothstep(0, 0.15, phase);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, (1.5 + phase * 2) * s, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Streaks in the direction of the roll, only where that circle isn't seen edge-on
+  const open = smoothstep(0.35, 0.8, Math.abs(fwd.x));
+  for (let i = 0; i < 3 && open > 0; i++) {
+    const start = -dir * t * 7 + (i / 3) * Math.PI * 2;
+    // Tapers and fades towards its tail
+    const ring = (k, r) => at(along3(along3(middle, fwd, Math.cos(start + dir * k * 0.13) * r), vec3(0, 1, 0), Math.sin(start + dir * k * 0.13) * r));
+    const [head, tail] = [ring(0, 18.5), ring(7, 18.5)];
+    const fade = ctx.createLinearGradient(head.x, head.y, tail.x, tail.y);
+    fade.addColorStop(0, `rgba(58, 54, 47, ${(0.5 * power * open).toFixed(3)})`);
+    fade.addColorStop(1, 'rgba(58, 54, 47, 0)');
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = fade;
+    ctx.beginPath();
+    for (let k = 0; k <= 7; k++) {
+      const p = ring(k, 18.5 + 0.8 * (1 - k / 7));
+      if (k) ctx.lineTo(p.x, p.y);
+      else ctx.moveTo(p.x, p.y);
+    }
+    for (let k = 7; k >= 0; k--) {
+      const p = ring(k, 18.5 - 0.8 * (1 - k / 7));
+      ctx.lineTo(p.x, p.y);
+    }
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 // Little motion ticks that burst out of the floor ahead of a landing paw and drift outward as they fade
@@ -1730,164 +1794,4 @@ function drawStar(ctx, cx, cy, r, fill, stroke, strokeW) {
   ctx.stroke();
   ctx.fillStyle = fill;
   ctx.fill();
-}
-
-/**
- * Dedicated ultra-smooth plush round fur-ball renderer for Scroll / Roll!
- * Eliminates capsule lumpiness and produces a genuinely round, silky-smooth 360° rolling ball
- * with rotating coat markings, tucked flush ears, curled inner tail, and subtle squash-bounce.
- */
-function renderSmoothRollBall(ctx, pose, skin, skel, x, y, s, outline, stickerOutline) {
-  const spinAngle = -pose.bodyPitch; // continuous forward/backward tumble angle
-  // Flip visual spin direction cleanly when facing left so scrolling forward always rolls in facing direction
-  const facingLeft = Math.cos(skel.totalYaw) < -0.15;
-  const rot = facingLeft ? -spinAngle : spinAngle;
-
-  const r = (skin.species === 'bear' ? 16.4 : 15.2) * s;
-  const bounce = Math.abs(Math.sin(spinAngle * 2)) * 1.4 * s;
-  const sqX = 1.03 - Math.abs(Math.sin(spinAngle * 2)) * 0.04;
-  const sqY = 0.97 + Math.abs(Math.sin(spinAngle * 2)) * 0.04;
-  const cx = x;
-  const cy = y - r * 0.88 - bounce;
-
-  const drawEarsOnRim = (isOutline) => {
-    // Two cute tucked ears hugging the upper-front rim of the rolling ball
-    const earCol = isOutline
-      ? '#ffffff'
-      : skin.pattern === 'siamese' || skin.pattern === 'spotted'
-        ? skin.stripe
-        : skin.coat;
-    const pad = isOutline ? outline : 0;
-
-    for (const offsetAng of [-0.42, -0.05]) {
-      ctx.save();
-      ctx.rotate(offsetAng);
-      ctx.beginPath();
-      if (skin.earType === 'bear') {
-        ctx.arc(r * 0.88, -r * 0.12, 3.8 * s + pad, 0, Math.PI * 2);
-      } else if (skin.earType === 'bunny') {
-        ctx.ellipse(r * 0.72, -r * 0.56, 7.6 * s + pad, 3.0 * s + pad, -0.55, 0, Math.PI * 2);
-      } else {
-        // Sleek folded-back cat/fox ear smoothly merging into the ball curve
-        ctx.moveTo(r * 0.62, -r * 0.62);
-        ctx.quadraticCurveTo(r * 1.06 + pad * 0.5, -r * 0.58 - pad * 0.4, r * 1.08 + pad * 0.7, -r * 0.16);
-        ctx.quadraticCurveTo(r * 0.92, r * 0.12, r * 0.68, -r * 0.12);
-        ctx.closePath();
-      }
-      ctx.fillStyle = earCol;
-      ctx.fill();
-      if (isOutline) {
-        ctx.lineJoin = 'round';
-        ctx.lineWidth = outline * 2.0;
-        ctx.strokeStyle = '#ffffff';
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  };
-
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.scale(sqX, sqY);
-
-  // Pass 1: Unified white sticker silhouette (if enabled)
-  if (stickerOutline) {
-    ctx.save();
-    ctx.rotate(rot);
-    drawEarsOnRim(true);
-    ctx.beginPath();
-    ctx.arc(0, 0, r + outline, 0, Math.PI * 2);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-    ctx.restore();
-  }
-
-  // Pass 2: Smooth rotating plush fur ball!
-  ctx.save();
-  ctx.rotate(rot);
-
-  // Ears smoothly tucked on the rim
-  drawEarsOnRim(false);
-
-  // Main round fur sphere
-  ctx.beginPath();
-  ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.fillStyle = skin.coat;
-  ctx.fill();
-
-  // Clipped interior markings & tucked swirl details (rotate cleanly WITH the ball!)
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.clip();
-
-  if (skin.pattern === 'tabby' && skin.stripe) {
-    // The back stripes, curling in from the rim of the rolling ball
-    ctx.fillStyle = skin.stripe;
-    for (const ang of [-2.4, -1.75, -1.1, 2.35, 1.7]) {
-      const [p0, p1, p2] = [[0, 1.05], [0.25, 0.55], [0.5, 0.28]].map(([turn, out]) => ({
-        x: Math.cos(ang + turn) * r * out,
-        y: Math.sin(ang + turn) * r * out,
-      }));
-      fillStripe(ctx, (u, edge) => {
-        const v = 1 - u;
-        const dx = v * (p1.x - p0.x) + u * (p2.x - p1.x);
-        const dy = v * (p1.y - p0.y) + u * (p2.y - p1.y);
-        const w = (edge * stripeHalfWidth(u) * s) / (Math.hypot(dx, dy) || 1);
-        return {
-          x: v * v * p0.x + 2 * v * u * p1.x + u * u * p2.x - dy * w,
-          y: v * v * p0.y + 2 * v * u * p1.y + u * u * p2.y + dx * w,
-        };
-      });
-    }
-  } else if (skin.pattern === 'tuxedo' || skin.pattern === 'fox') {
-    ctx.beginPath();
-    ctx.arc(r * 0.22, r * 0.35, r * 0.62, 0, Math.PI * 2);
-    ctx.fillStyle = skin.belly;
-    ctx.fill();
-  } else if (skin.pattern === 'calico') {
-    ctx.beginPath();
-    ctx.arc(-r * 0.45, -r * 0.3, r * 0.56, 0, Math.PI * 2);
-    ctx.fillStyle = skin.stripe;
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(r * 0.3, -r * 0.45, r * 0.46, 0, Math.PI * 2);
-    ctx.fillStyle = skin.patchDark || '#5a3d2b';
-    ctx.fill();
-  } else if (skin.pattern === 'siamese') {
-    ctx.beginPath();
-    ctx.arc(r * 0.42, r * 0.1, r * 0.46, 0, Math.PI * 2);
-    ctx.fillStyle = skin.stripe;
-    ctx.fill();
-  } else if (skin.pattern === 'spotted' && skin.stripe) {
-    ctx.beginPath();
-    ctx.arc(-r * 0.35, -r * 0.25, r * 0.52, 0, Math.PI * 2);
-    ctx.fillStyle = skin.stripe;
-    ctx.fill();
-  }
-
-  // Subtle tucked inner tail spiral & curled paws accent (no peeking eye during scroll roll!)
-  ctx.strokeStyle = skin.coat === '#18181c' || skin.coat === '#1d1e24'
-    ? 'rgba(255, 255, 255, 0.12)'
-    : 'rgba(0, 0, 0, 0.11)';
-  ctx.lineWidth = 2.0 * s;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.arc(0, 0, r * 0.56, 0.6, 2.75);
-  ctx.stroke();
-
-  ctx.restore();
-  ctx.restore();
-
-  // Stationary top-left 3D soft lighting sheen so the ball feels truly spherical & plush as it rotates!
-  const sphereGrad = ctx.createRadialGradient(-r * 0.32, -r * 0.36, r * 0.1, 0, 0, r * 1.15);
-  sphereGrad.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
-  sphereGrad.addColorStop(0.55, 'rgba(255, 255, 255, 0)');
-  sphereGrad.addColorStop(1, 'rgba(0, 0, 0, 0.24)');
-  ctx.beginPath();
-  ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.fillStyle = sphereGrad;
-  ctx.fill();
-
-  ctx.restore();
 }

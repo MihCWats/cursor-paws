@@ -525,40 +525,32 @@ export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1, opts = 
     }
 
     case 'roll': {
-      // Tight, seamless head-over-heels somersault ball with tail tucked 100% INSIDE the body loop!
-      const a = u * TAU;
-      p.bodyPitch = -a;
-      p.bodyOffset.y = 3.8 + Math.abs(Math.sin(a * 2)) * 1.0;
-      p.squashY = 0.96 + Math.cos(a * 2) * 0.04;
-      p.stretchX = 0.90 - Math.cos(a * 2) * 0.04;
-
-      // Arch back tightly into a round bean/ball centered on pivot (y = 15.5)
-      p.pelvisY = 13.8;
-      p.midY = 17.6;
-      p.chestY = 14.0;
+      // Curled up into a ball around the pivot, chin on the chest. roll.js turns it
+      p.squashY = 1;
+      p.stretchX = 0.7;
+      p.pelvisY = 12.8;
+      p.midY = 16.6;
+      p.chestY = 14.2;
       p.archY = 2.6;
 
-      // Head ducks snugly into the chest with ears folded flush along the ball contour
-      p.headOffset.x = -8.6;
-      p.headOffset.y = -9.6;
-      p.headPitch = -0.72;
-      p.earFlatten = 0.92;
+      p.headOffset.x = -5.4;
+      p.headOffset.y = -8.6;
+      p.headPitch = -0.55;
+      p.earFlatten = 0.55;
       p.eyeMood = 'happy';
       p.eyeOpenL = 0;
       p.eyeOpenR = 0;
 
-      // Pack all 4 paws tightly into the core of the rolling ball
-      p.legs.FL.paw = { x: 3.4, y: 11.8, z: -3.2 };
-      p.legs.FR.paw = { x: 3.4, y: 11.8, z: 3.2 };
-      p.legs.BL.paw = { x: -3.8, y: 11.8, z: -3.2 };
-      p.legs.BR.paw = { x: -3.8, y: 11.8, z: 3.2 };
+      // Front paws under the chin, hind paws tucked in below them
+      p.legs.FL.paw = { x: 12.0, y: 5.8, z: -4.4 };
+      p.legs.FR.paw = { x: 12.0, y: 5.8, z: 4.4 };
+      p.legs.BL.paw = { x: 0.5, y: 4.4, z: -5.0 };
+      p.legs.BR.paw = { x: 0.5, y: 4.4, z: 5.0 };
 
-      // Curl tail completely INSIDE the underside of the ball (never sticks out!)
       p.tailTuck = 1.0;
       p.tailWaveAmp = 0.0;
       p.shadowScaleX = 0.78;
       p.shadowScaleZ = 0.84;
-      p.fx.rollSpin = 1;
       break;
     }
 

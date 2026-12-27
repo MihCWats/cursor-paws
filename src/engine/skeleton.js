@@ -14,6 +14,7 @@ export function createBasePose() {
     bodyYawOffset: 0,
     squashY: 1,
     stretchX: 1,
+    press: 0, // squashes the whole picture towards the floor, below 0 stretches it up
 
     // Sleek torso raised cleanly above longer graceful legs
     pelvisY: 16.8,
@@ -46,7 +47,7 @@ export function createBasePose() {
     tailCurlYaw: 0,
     tailWaveAmp: 0.16,
     tailWavePhase: 0,
-    tailTuck: 0, // 0 = normal tail, 1 = curled completely inside belly ball (Roll!)
+    tailTuck: 0, // 0 = normal tail, 1 = curled up against the rump (somersault)
 
     // Facial expression
     eyeOpenL: 1,
@@ -64,7 +65,7 @@ export function createBasePose() {
       purr: 0,
       swatL: 0,
       swatR: 0,
-      rollSpin: 0,
+      roll: 0, // speed of the somersault, below 0 when rolling backward
       time: 0,
     },
   };
@@ -78,6 +79,7 @@ export function lerpPose(a, b, t) {
   out.bodyYawOffset = lerpAngle(a.bodyYawOffset, b.bodyYawOffset, t);
   out.squashY = lerp(a.squashY, b.squashY, t);
   out.stretchX = lerp(a.stretchX, b.stretchX, t);
+  out.press = lerp(a.press, b.press, t);
 
   out.pelvisY = lerp(a.pelvisY, b.pelvisY, t);
   out.midY = lerp(a.midY, b.midY, t);
@@ -225,6 +227,7 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
     const b1W = toWorld(b1);
     const b2W = toWorld(b2);
     const tipW = toWorld(tip);
+    tipW.y = Math.max(tipW.y, 1); // folds on the floor instead of going through it
     return {
       b1W, b2W, tipW,
       b1S: toScreen(b1W),
@@ -269,7 +272,8 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
   // Species-specific smooth tail spine
   const tailPointsW = [];
   const tailPointsS = [];
-  let cur = vec3(pelvisL.x - 4.2, pelvisL.y + 1.5, pelvisL.z);
+  const root = vec3(pelvisL.x - 4.2, pelvisL.y + 1.5, pelvisL.z);
+  let cur = root;
   tailPointsW.push(toWorld(cur));
   tailPointsS.push(toScreen(tailPointsW[0]));
 
@@ -298,19 +302,8 @@ export function buildSkeleton(pose, facingYaw, originX, originY, scale, skin = n
     const dz = Math.cos(pitch) * Math.sin(yaw) * segLen;
     cur = { x: cur.x + dx, y: Math.max(2.6, cur.y + dy), z: cur.z + dz };
 
-    // When rolling (tailTuck > 0), curl the tail smoothly INSIDE the underside of the body ball!
-    let ptLocal = cur;
-    if (tuck > 0.01) {
-      // Spiral inward from pelvis rump -> down under belly -> forward toward chest center
-      const ang = -Math.PI * 0.65 + frac * Math.PI * 1.15;
-      const rad = lerp(6.8, 3.2, frac);
-      const tuckedPt = {
-        x: pelvisL.x * (1 - frac * 0.85) + Math.cos(ang) * rad + 2.8 * frac,
-        y: (pelvisL.y - 2.6) + Math.sin(ang) * rad * 0.72,
-        z: pelvisL.z + Math.sin(frac * Math.PI) * 1.8,
-      };
-      ptLocal = lerp3(cur, tuckedPt, tuck);
-    }
+    // In a somersault it curls up against the rump
+    const ptLocal = tuck > 0.01 ? lerp3(cur, root, tuck * 0.92) : cur;
 
     const w = toWorld(ptLocal);
     tailPointsW.push(w);

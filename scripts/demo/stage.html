@@ -266,7 +266,7 @@ function* scroll() {
     point(mix(x, spot[0], ease(t / 0.4)), mix(y, spot[1], ease(t / 0.4)));
     follow();
   });
-  cat.scrollVel = 0;
+  while (cat.roll.active) yield* during(1 / FPS, () => follow()); // lands on its feet first
 }
 
 function* purr() {

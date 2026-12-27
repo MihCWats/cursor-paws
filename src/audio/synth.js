@@ -359,9 +359,9 @@ export class CatSynth {
   }
 
   /**
-   * Muffled soft velvet roll whoosh for scroll wheel.
+   * Muffled soft velvet roll whoosh for scroll wheel, a little brighter the faster the pet rolls (speed 0 to 1).
    */
-  playRollTick() {
+  playRollTick(speed = 0.4) {
     const ctx = this._ensureCtx();
     if (!ctx || this.volume <= 0.01) return;
 
@@ -372,8 +372,9 @@ export class CatSynth {
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
     bp.Q.setValueAtTime(1.8, now);
-    bp.frequency.setValueAtTime(420, now);
-    bp.frequency.exponentialRampToValueAtTime(240, now + 0.07);
+    const pitch = 320 + 250 * Math.min(1, speed);
+    bp.frequency.setValueAtTime(pitch, now);
+    bp.frequency.exponentialRampToValueAtTime(pitch * 0.57, now + 0.07);
 
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.0001, now);

@@ -10,6 +10,7 @@ import { drawCharacterPawCursor } from './engine/paw_cursor.js';
 import {
   TAU, COS_P, SIN_P, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic,
 } from './engine/math3d.js';
+import { createRoll, pushRoll, rollPose, stepRoll } from './engine/roll.js';
 import { CatSynth } from './audio/synth.js';
 
 const CANONICAL_FALL_YAW = Math.PI * 0.32;
@@ -92,8 +93,7 @@ const cat = {
   sleepCurlDir: 1,
   sleepAnchor: null,
   idleSeconds: 0,
-  scrollVel: 0,
-  rollPhase: 0,
+  roll: createRoll(), // somersault from scrolling
   dragging: false,
   grip: null, // towing state while dragging (see updateDrag)
   primeTell: null, // { type: 'dizzy' | 'purr', timer: seconds }
@@ -245,14 +245,14 @@ function updateDrag(dt, renderScale, now) {
 }
 
 /**
- * Moves the displayed pose to `evaluated`. Gaits, drags and paw presses crossfade in briefly and are then
+ * Moves the displayed pose to `evaluated`. Gaits, drags, somersaults and paw presses crossfade in briefly and are then
  * shown exactly, since continuous smoothing would swallow quick steps and strikes; slower clips ease in.
  */
 function applyPose(clip, evaluated, dt, now) {
   const isPaw = PAW_CLIPS.has(clip);
   const isGait = clip === 'walk' || clip === 'run';
   if (clip !== cat.posedClip) cat.blendUntil = now + 400;
-  if (isPaw || isGait || clip === 'drag') {
+  if (isPaw || isGait || clip === 'drag' || clip === 'roll') {
     const sameGait = isGait && (cat.posedClip === 'walk' || cat.posedClip === 'run');
     if (clip !== cat.posedClip && !sameGait) {
       cat.fadeFrom = cat.pose;
@@ -264,7 +264,7 @@ function applyPose(clip, evaluated, dt, now) {
     if (w >= 1) cat.fadeFrom = null;
   } else {
     cat.fadeFrom = null;
-    cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-(clip === 'roll' ? 22 : 13) * dt));
+    cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-13 * dt));
   }
   cat.posedClip = clip;
   cat.pose.fx.time = now * 0.001;
@@ -340,7 +340,7 @@ function toggleCatHidden() {
     scurryElapsed = 0;
     cat.oneShot = null;
     cat.primeTell = null;
-    cat.scrollVel = 0;
+    cat.roll = createRoll();
     cat.dragging = false;
     cat.idleSeconds = 0;
     synth.playRollTick();
@@ -593,7 +593,7 @@ function frameInterval(now) {
     now < cat.blendUntil ||
     cat.clip === 'walk' ||
     cat.clip === 'lieDown' ||
-    Math.abs(cat.scrollVel) > 0.14 ||
+    cat.roll.active ||
     Math.hypot(cat.vx, cat.vy) > 12 ||
     (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
   if (isActive) return 16;
@@ -729,15 +729,13 @@ async function connectTauriEvents() {
 
   await listen('pet-scroll', (e) => {
     if (!visible || catHideState !== 'shown') return;
-    const rawDelta = e.payload?.delta || -120;
-    const dir = rawDelta > 0 ? -1 : 1;
-    const impulse = dir * clamp(Math.abs(rawDelta) / 120, 0.45, 1.8) * 2.2;
-    cat.scrollVel = clamp(cat.scrollVel * 0.45 + impulse, -3.6, 3.6);
+    if (cat.dragging) return; // it has its paws full
+    pushRoll(cat.roll, -(e.payload?.delta || -120) / 120);
     cat.idleSeconds = 0;
     cat.sleepAnchor = null;
     const now = performance.now();
     if (now - lastRollSound > 180) {
-      synth.playRollTick();
+      synth.playRollTick(Math.abs(cat.roll.spin) / 20);
       lastRollSound = now;
     }
   });
@@ -1116,14 +1114,17 @@ function renderFrame(now) {
   let clipOpts;
   let gaitPose = null;
 
-  if (Math.abs(cat.scrollVel) > 0.14) {
-    cat.rollPhase = ((cat.rollPhase + cat.scrollVel * dt) % 1 + 1) % 1;
-    cat.scrollVel *= Math.exp(-3.8 * dt);
-    targetClip = 'roll';
-    targetU = cat.rollPhase;
-  } else if (cat.oneShot) {
+  // The somersault lies over whatever the pet would do otherwise, so it tucks in and gets up without a cut
+  stepRoll(cat.roll, dt, cat.dragging || cat.oneShot !== null, cat.following ? speed / renderScale : 0);
+  if (cat.roll.active) cat.idleSeconds = 0;
+  if (cat.roll.landed) {
+    if (cat.roll.landed > 6) cat.primeTell = { type: 'dizzy', timer: 0.9 };
+    cat.roll.landed = 0;
+  }
+
+  if (cat.oneShot) {
     const def = getClip(cat.oneShot);
-    cat.oneShotTime += dt;
+    if (cat.roll.tuck < 0.5) cat.oneShotTime += dt;
     targetClip = cat.oneShot;
     targetU = clamp(cat.oneShotTime / def.duration, 0, 1);
     if (cat.oneShot === 'spinAndFall') {
@@ -1169,8 +1170,8 @@ function renderFrame(now) {
     }
   }
 
-  cat.clip = targetClip;
-  const evaluated = gaitPose || evaluateClip(targetClip, targetU, now * 0.001, cat.sleepCurlDir, clipOpts);
+  cat.clip = cat.roll.active ? 'roll' : targetClip;
+  let evaluated = gaitPose || evaluateClip(targetClip, targetU, now * 0.001, cat.sleepCurlDir, clipOpts);
   if (targetClip === 'spinAndFall') {
     // cat.yaw already smoothly drives the full turn + alignment to CANONICAL_FALL_YAW!
     evaluated.bodyYawOffset = 0;
@@ -1195,7 +1196,8 @@ function renderFrame(now) {
     }
   }
 
-  applyPose(targetClip, evaluated, dt, now);
+  if (cat.roll.active) evaluated = rollPose(evaluated, cat.roll, now * 0.001);
+  applyPose(cat.clip, evaluated, dt, now);
 
   renderCat(ctx, cat.pose, skin, {
     x: cat.x,
