@@ -17,6 +17,7 @@ static PET_VISIBLE: AtomicBool = AtomicBool::new(true);
 static CAT_HIDDEN: AtomicBool = AtomicBool::new(false);
 static SOUND_ENABLED: AtomicBool = AtomicBool::new(false);
 static STICKER_OUTLINE: AtomicBool = AtomicBool::new(false);
+static PET_SHADOW: AtomicBool = AtomicBool::new(false);
 static HIDE_OS_CURSOR_WANTED: AtomicBool = AtomicBool::new(false);
 
 const HIDE_EDGES: &[(&str, &str)] = &[
@@ -73,6 +74,7 @@ struct TrayChecks {
     pause_all: CheckMenuItem<tauri::Wry>,
     sound: CheckMenuItem<tauri::Wry>,
     outline: CheckMenuItem<tauri::Wry>,
+    shadow: CheckMenuItem<tauri::Wry>,
     autostart: CheckMenuItem<tauri::Wry>,
     edges: Vec<(String, CheckMenuItem<tauri::Wry>)>,
     toys: Vec<(String, CheckMenuItem<tauri::Wry>)>,
@@ -90,6 +92,9 @@ impl TrayChecks {
     }
     fn set_sound(&self, enabled: bool) {
         let _ = self.sound.set_checked(enabled);
+    }
+    fn set_shadow(&self, enabled: bool) {
+        let _ = self.shadow.set_checked(enabled);
     }
     fn set_outline(&self, enabled: bool) {
         let _ = self.outline.set_checked(enabled);
@@ -372,6 +377,7 @@ fn main() {
             let item_toggle = CheckMenuItem::with_id(app, "toggle", "Pause All  (Ctrl+Alt+C)", true, false, None::<&str>)?;
             let item_sound = CheckMenuItem::with_id(app, "sound", "Sound Effects", true, false, None::<&str>)?;
             let item_outline = CheckMenuItem::with_id(app, "outline", "White Outline", true, false, None::<&str>)?;
+            let item_shadow = CheckMenuItem::with_id(app, "shadow", "Pet Shadow", true, false, None::<&str>)?;
             let item_autostart = CheckMenuItem::with_id(
                 app,
                 "autostart",
@@ -429,6 +435,7 @@ fn main() {
                 pause_all: item_toggle.clone(),
                 sound: item_sound.clone(),
                 outline: item_outline.clone(),
+                shadow: item_shadow.clone(),
                 autostart: item_autostart.clone(),
                 edges: edge_items,
                 toys: toy_items,
@@ -449,6 +456,10 @@ fn main() {
                     if let Some(snd) = val.get("sound").and_then(|v| v.as_bool()) {
                         SOUND_ENABLED.store(snd, Ordering::Relaxed);
                         checks_init.set_sound(snd);
+                    }
+                    if let Some(sh) = val.get("shadow").and_then(|v| v.as_bool()) {
+                        PET_SHADOW.store(sh, Ordering::Relaxed);
+                        checks_init.set_shadow(sh);
                     }
                     if let Some(out) = val.get("outline").and_then(|v| v.as_bool()) {
                         STICKER_OUTLINE.store(out, Ordering::Relaxed);
@@ -502,6 +513,7 @@ fn main() {
                     &item_sound,
                     &toy_submenu,
                     &item_outline,
+                    &item_shadow,
                     &PredefinedMenuItem::separator(app)?,
                     &char_submenu,
                     &size_submenu,
@@ -537,7 +549,12 @@ fn main() {
                         sync_os_cursor_visibility();
                         checks_menu.set_toy(toy_id);
                         let _ = app.emit("tray-set-cursor-toy", toy_id);
-                    } else if id == "outline" {
+                    } else if id == "shadow" {
+            let next = !PET_SHADOW.load(Ordering::Relaxed);
+            PET_SHADOW.store(next, Ordering::Relaxed);
+            checks_menu.set_shadow(next);
+            let _ = app.emit("tray-toggle-shadow", next);
+        } else if id == "outline" {
                         let next = !STICKER_OUTLINE.load(Ordering::Relaxed);
                         STICKER_OUTLINE.store(next, Ordering::Relaxed);
                         checks_menu.set_outline(next);

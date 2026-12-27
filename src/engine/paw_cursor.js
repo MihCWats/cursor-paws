@@ -91,7 +91,7 @@ export function drawCharacterPawCursor(ctx, x, y, skin, options = {}) {
   const {
     tilt = 0,
     squish = 0,
-    size = 1.0,
+    size = 0.85,
     stickerOutline = false,
   } = options;
 

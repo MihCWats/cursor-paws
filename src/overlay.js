@@ -44,6 +44,7 @@ const saved = loadSavedPrefs();
 let skin = normalizeSkin(saved?.skin || getSkin('marmalade'));
 let scale = typeof saved?.scale === 'number' ? saved.scale : 1.45;
 let stickerOutline = typeof saved?.outline === 'boolean' ? saved.outline : false;
+let petShadow = typeof saved?.shadow === 'boolean' ? saved.shadow : false;
 let cursorToy = saved?.cursorToy ? (saved.cursorToy === 'yarn' ? 'paw' : saved.cursorToy) : 'laser';
 let hideEdge = typeof saved?.hideEdge === 'string' ? saved.hideEdge : 'top';
 let followSpeed = typeof saved?.followSpeed === 'number' ? saved.followSpeed : 1.0;
@@ -118,6 +119,7 @@ function persistCurrentPrefs() {
     sound: synth.enabled,
     volume: synth.volume,
     outline: stickerOutline,
+    shadow: petShadow,
     cursorToy,
     hideEdge,
     followSpeed,
@@ -375,6 +377,8 @@ async function connectTauriEvents() {
       hideEdge,
       sound: synth.enabled,
       outline: stickerOutline,
+      shadow: petShadow,
+    shadow: petShadow,
     }).catch(() => {});
   }
 
@@ -539,6 +543,11 @@ async function connectTauriEvents() {
 
   await listen('tray-toggle-sound', (e) => {
     synth.setEnabled(Boolean(e.payload));
+    persistCurrentPrefs();
+  });
+
+  await listen('tray-toggle-shadow', (e) => {
+    petShadow = Boolean(e.payload);
     persistCurrentPrefs();
   });
 
@@ -769,7 +778,7 @@ function loop(now) {
       y: cat.y,
       scale: renderScale,
       yaw: cat.yaw,
-      showShadow: true,
+      showShadow: petShadow,
       showFx: true,
       stickerOutline,
     });
@@ -966,7 +975,7 @@ function loop(now) {
     y: cat.y,
     scale: renderScale,
     yaw: cat.yaw,
-    showShadow: true,
+    showShadow: petShadow,
     showFx: true,
     stickerOutline,
   });
