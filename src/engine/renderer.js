@@ -39,7 +39,7 @@ function drawCapsule(ctx, x1, y1, r1, x2, y2, r2, fillStyle) {
 /**
  * Draws a continuous smooth variable-width ribbon along a polyline (for seamless organic tails!).
  */
-function drawTaperedSpline(ctx, pts, radii, fillStyle, tipColor = null, tipStartFrac = 0.65, rings = null) {
+function drawTaperedSpline(ctx, pts, radii, fillStyle, tipColor = null, tipStartFrac = 0.65, rings = null, fillFolds = true) {
   if (pts.length < 2) return;
   // Subdivide via quadratic midpoints for ultra-smooth curvature
   const smoothPts = [];
@@ -82,8 +82,23 @@ function drawTaperedSpline(ctx, pts, radii, fillStyle, tipColor = null, tipStart
     right.push({ x: smoothPts[i].x - nx * r, y: smoothPts[i].y - ny * r });
   }
 
+  // Pointing at the viewer, a thick ribbon folds over itself and would get holes
+  let folded = false;
+  for (let i = 1; i < smoothPts.length && fillFolds && !folded; i++) {
+    const dx = smoothPts[i].x - smoothPts[i - 1].x;
+    const dy = smoothPts[i].y - smoothPts[i - 1].y;
+    folded = [left, right].some((side) => (side[i].x - side[i - 1].x) * dx + (side[i].y - side[i - 1].y) * dy < 0);
+  }
+
   const drawRibbonPath = () => {
     ctx.beginPath();
+    if (folded) {
+      smoothPts.forEach(({ x, y }, i) => {
+        ctx.moveTo(x + smoothR[i], y);
+        ctx.arc(x, y, smoothR[i], 0, Math.PI * 2);
+      });
+      return;
+    }
     ctx.moveTo(left[0].x, left[0].y);
     for (let i = 1; i < left.length; i++) ctx.lineTo(left[i].x, left[i].y);
     const last = smoothPts[smoothPts.length - 1];
@@ -213,7 +228,7 @@ function drawEarShape(ctx, ear, earType, s, expand, fillStyle, open = 1) {
       });
       radii.push(full * Math.hypot(4.3 * s * facing, 2.1 * s) + expand);
     }
-    drawTaperedSpline(ctx, pts, radii, fillStyle);
+    drawTaperedSpline(ctx, pts, radii, fillStyle, null, 1, null, false);
     return;
   }
 

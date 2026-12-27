@@ -26,7 +26,7 @@ const BODY_PIVOT_Y = 15.5; // must match the pivot in buildSkeleton()
 
 // Pins a paw to a floor-space target no matter how the body bobs, leans or squashes, by undoing the
 // body transform buildSkeleton() applies. Call it after the pose's body values are final.
-function placePaw(p, key, x, y, z) {
+export function placePaw(p, key, x, y, z) {
   let v = rotY({ x, y, z }, -p.bodyYawOffset);
   v = { x: v.x - p.bodyOffset.x, y: v.y - p.bodyOffset.y - BODY_PIVOT_Y, z: v.z - p.bodyOffset.z };
   v = rotX(rotZ(v, -p.bodyPitch), -p.bodyRoll);

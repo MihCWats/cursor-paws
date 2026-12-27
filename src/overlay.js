@@ -11,6 +11,7 @@ import {
   TAU, COS_P, SIN_P, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic,
 } from './engine/math3d.js';
 import { createRoll, pushRoll, rollPose, stepRoll } from './engine/roll.js';
+import { afterWake, createWake, startWake, stepWake, wakePose } from './engine/wake.js';
 import { CatSynth } from './audio/synth.js';
 
 const CANONICAL_FALL_YAW = Math.PI * 0.32;
@@ -76,7 +77,7 @@ const edgeBump = {
 
 const pointer = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
 // The latest pointer report and the span it covers, so towing can glide between the uneven native updates
-const report = { fromX: pointer.x, fromY: pointer.y, at: 0, span: 20 };
+const report = { fromX: pointer.x, fromY: pointer.y, at: 0, span: 20, pace: 0 };
 const cat = {
   x: window.innerWidth * 0.5 - 40,
   y: window.innerHeight * 0.5,
@@ -92,6 +93,8 @@ const cat = {
   spinTotalDelta: TAU,
   sleepCurlDir: 1,
   sleepAnchor: null,
+  nap: 0, // 0 = up, below 1 = still lying down, then 1 + seconds asleep
+  wake: createWake(),
   idleSeconds: 0,
   roll: createRoll(), // somersault from scrolling
   rollNext: 0, // notches scrolled during a paw press, rolled once it is done
@@ -105,7 +108,8 @@ const cat = {
   fadeTime: 0,
   blendUntil: 0, // keeps frames smooth while the body eases into a new clip
   posedClip: 'idle',
-  pose: createBasePose(),
+  base: createBasePose(), // what it is doing, before waking up or a somersault is laid over it
+  pose: createBasePose(), // what is drawn
 };
 
 const PAW_CLIPS = new Set(['leftPaw', 'rightPaw', 'bothPaws']);
@@ -246,29 +250,34 @@ function updateDrag(dt, renderScale, now) {
 }
 
 /**
- * Moves the displayed pose to `evaluated`. Gaits, drags, somersaults and paw presses crossfade in briefly and are then
- * shown exactly, since continuous smoothing would swallow quick steps and strikes; slower clips ease in.
+ * Moves the pet into `evaluated`. Gaits, drags and paw presses crossfade in briefly and are then shown exactly,
+ * since continuous smoothing would swallow quick steps and strikes; slower clips ease in. Waking up and somersaults
+ * lie over the result and blend by themselves, so whatever changes underneath them never cuts.
  */
 function applyPose(clip, evaluated, dt, now) {
   const isPaw = PAW_CLIPS.has(clip);
   const isGait = clip === 'walk' || clip === 'run';
   if (clip !== cat.posedClip) cat.blendUntil = now + 400;
-  if (isPaw || isGait || clip === 'drag' || clip === 'roll') {
+  if (isPaw || isGait || clip === 'drag') {
     const sameGait = isGait && (cat.posedClip === 'walk' || cat.posedClip === 'run');
     if (clip !== cat.posedClip && !sameGait) {
-      cat.fadeFrom = cat.pose;
+      cat.fadeFrom = cat.base;
       cat.fadeTime = 0;
     }
     cat.fadeTime += dt;
     const w = cat.fadeFrom ? smoothstep(0, isPaw ? 0.07 : 0.14, cat.fadeTime) : 1;
-    cat.pose = w < 1 ? lerpPose(cat.fadeFrom, evaluated, w) : evaluated;
+    cat.base = w < 1 ? lerpPose(cat.fadeFrom, evaluated, w) : evaluated;
     if (w >= 1) cat.fadeFrom = null;
   } else {
     cat.fadeFrom = null;
-    cat.pose = lerpPose(cat.pose, evaluated, 1 - Math.exp(-13 * dt));
+    cat.base = lerpPose(cat.base, evaluated, 1 - Math.exp(-13 * dt));
   }
   cat.posedClip = clip;
-  cat.pose.fx.time = now * 0.001;
+  cat.base.fx.time = now * 0.001;
+
+  cat.pose = cat.wake.awake < 1 ? wakePose(cat.base, cat.wake) : cat.base;
+  if (cat.roll.active) cat.pose = rollPose(cat.pose, cat.roll, now * 0.001);
+  else if (cat.wake.active) cat.pose = afterWake(cat.pose, cat.wake);
 }
 
 // Dirty bounding rects keep transparent compositing feather-light!
@@ -343,6 +352,9 @@ function toggleCatHidden() {
     cat.primeTell = null;
     cat.roll = createRoll();
     cat.rollNext = 0;
+    cat.nap = 0;
+    cat.wake = createWake();
+    cat.base = cat.pose;
     cat.dragging = false;
     cat.idleSeconds = 0;
     synth.playRollTick();
@@ -357,7 +369,7 @@ function toggleCatHidden() {
       cat.vx = 0;
       cat.vy = 0;
       cat.yaw = Math.atan2(pointer.y - cat.y, pointer.x - cat.x);
-      cat.pose = createBasePose();
+      cat.base = createBasePose();
     }
     catHideState = 'scurrying_in';
     scurryElapsed = 0;
@@ -569,11 +581,28 @@ function isRestingAsleep() {
   return (
     (cat.clip === 'sleep' || cat.clip === 'lieDown') &&
     cat.sleepAnchor !== null &&
-    Math.hypot(pointer.x - cat.sleepAnchor.x, pointer.y - cat.sleepAnchor.y) < WAKE_MOVE_DIST
+    Math.hypot(pointer.x - cat.sleepAnchor.x, pointer.y - cat.sleepAnchor.y) < WAKE_MOVE_DIST &&
+    Math.hypot(pointer.x - cat.x, pointer.y - cat.y) < followRadius() + WAKE_MOVE_DIST // far away always wakes it
   );
 }
 
 /** How far the pointer may be before the pet sets off, with a little slack so tiny jitters don't cause stutter-steps. */
+/** How sudden the pointer's last move was, 0 to 1. */
+const suddenness = () => smoothstep(700, 2300, report.pace);
+
+/** Wakes the pet as gently or as suddenly as you called it. */
+function wakeUp() {
+  const asleep = cat.nap > 0.55;
+  const sudden = PAW_CLIPS.has(cat.oneShot) ? 0.45 : cat.dragging ? 0.3 : suddenness();
+  if (!asleep || cat.roll.active || (cat.oneShot && !PAW_CLIPS.has(cat.oneShot))) startWake(cat.wake, cat.pose, 'uncurl');
+  else if (sudden > 0.25) startWake(cat.wake, cat.pose, 'startle', sudden);
+  else startWake(cat.wake, cat.pose, 'stretch', smoothstep(0, 6, cat.nap)); // the longer the nap, the bigger the yawn
+  // Up for good, whatever woke it. Otherwise it would doze off again in the same frame
+  cat.nap = 0;
+  cat.idleSeconds = 0;
+  cat.sleepAnchor = null;
+}
+
 function followRadius() {
   return (42 + (cat.following ? 0 : 7)) * scale;
 }
@@ -596,6 +625,7 @@ function frameInterval(now) {
     cat.clip === 'walk' ||
     cat.clip === 'lieDown' ||
     cat.roll.active ||
+    cat.wake.active ||
     Math.hypot(cat.vx, cat.vy) > 12 ||
     (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
   if (isActive) return 16;
@@ -689,7 +719,9 @@ async function connectTauriEvents() {
     }
     report.fromX = pointer.x;
     report.fromY = pointer.y;
+    if (now - report.at > 200) report.pace = 0;
     report.span = clamp(now - report.at, 8, 40);
+    report.pace = lerp((Math.hypot(lx - pointer.x, ly - pointer.y) / report.span) * 1000, report.pace, Math.exp(-report.span / 25));
     report.at = now;
     pointer.x = lx;
     pointer.y = ly;
@@ -1060,7 +1092,20 @@ function renderFrame(now) {
     cat.vy *= 0.25;
   }
 
-  const canMove = !isRestingAsleep() && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
+  if (cat.nap > 0 && (cat.oneShot || cat.dragging || cat.roll.active || !isRestingAsleep())) {
+    wakeUp();
+    stepWake(cat.wake, Math.min(dt, 1 / 60)); // the frame before was a slow one
+  } else if (cat.wake.active) {
+    const called = cat.oneShot || cat.dragging || cat.roll.active;
+    // A flick away in the middle of a stretch still makes it jump
+    if (!called && cat.wake.kind === 'stretch' && cat.wake.awake <= 0 && now - report.at < 60 && suddenness() > 0.5) {
+      startWake(cat.wake, cat.pose, 'startle', suddenness());
+    }
+    stepWake(cat.wake, dt, called ? 1 : 0.85 * smoothstep(100, 320, dist / scale));
+  }
+  const gettingUp = cat.wake.active && cat.wake.awake < 0.35;
+
+  const canMove = !isRestingAsleep() && !gettingUp && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
   const isPressing = !cat.dragging && PAW_CLIPS.has(cat.oneShot);
   cat.following = canMove && !cat.dragging && dist > followRadius();
   let speed = 0;
@@ -1105,6 +1150,9 @@ function renderFrame(now) {
   if (isPressing) {
     // Turn to the pointer during the wind-up so the pounce leans right into it
     if (dist > 10 * scale) cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-20 * dt));
+  } else if (gettingUp && cat.wake.kind === 'startle' && !cat.dragging) {
+    // Whips round to whatever woke it, in the air
+    if (dist > 10 * scale) cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-16 * dt));
   } else if (cat.oneShot && cat.oneShot !== 'spinAndFall' && cat.targetPoseYaw !== null) {
     cat.yaw = lerpAngle(cat.yaw, cat.targetPoseYaw, 1 - Math.exp(-16 * dt));
   } else if (!cat.dragging && !cat.oneShot && speed < 18) {
@@ -1139,7 +1187,7 @@ function renderFrame(now) {
 
   if (cat.oneShot) {
     const def = getClip(cat.oneShot);
-    if (cat.roll.tuck < 0.5) cat.oneShotTime += dt;
+    if (cat.roll.tuck < 0.5 && cat.wake.awake > 0.3) cat.oneShotTime += dt;
     targetClip = cat.oneShot;
     targetU = clamp(cat.oneShotTime / def.duration, 0, 1);
     if (cat.oneShot === 'spinAndFall') {
@@ -1156,7 +1204,7 @@ function renderFrame(now) {
     gaitPose = evaluateGait(dt, renderScale, now);
     targetClip = cat.gaitRun > 0.5 ? 'run' : 'walk';
   } else {
-    cat.idleSeconds += dt;
+    if (!gettingUp) cat.idleSeconds += dt;
     // While turning around in place to face you before sitting, take gentle little turning steps
     // instead of sliding motionless feet like a statue, and finish the turn cleanly before sitting!
     if (cat.idleSeconds >= 2.4 && cat.idleSeconds < 3.45 && turnSpeed > 0.45) {
@@ -1177,16 +1225,18 @@ function renderFrame(now) {
       if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
       targetClip = 'lieDown';
       targetU = clamp((cat.idleSeconds - 7.2) / 2.1, 0, 1);
+      cat.nap = Math.max(0.01, targetU * 0.99);
     } else {
       if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
       targetClip = 'sleep';
+      cat.nap = Math.max(1, cat.nap) + dt;
       cat.clipTime += dt;
       targetU = (cat.clipTime / getClip('sleep').duration) % 1;
     }
   }
 
-  cat.clip = cat.roll.active ? 'roll' : targetClip;
-  let evaluated = gaitPose || evaluateClip(targetClip, targetU, now * 0.001, cat.sleepCurlDir, clipOpts);
+  cat.clip = cat.roll.active ? 'roll' : cat.wake.awake < 1 ? 'wake' : targetClip;
+  const evaluated = gaitPose || evaluateClip(targetClip, targetU, now * 0.001, cat.sleepCurlDir, clipOpts);
   if (targetClip === 'spinAndFall') {
     // cat.yaw already smoothly drives the full turn + alignment to CANONICAL_FALL_YAW!
     evaluated.bodyYawOffset = 0;
@@ -1211,8 +1261,7 @@ function renderFrame(now) {
     }
   }
 
-  if (cat.roll.active) evaluated = rollPose(evaluated, cat.roll, now * 0.001);
-  applyPose(cat.clip, evaluated, dt, now);
+  applyPose(targetClip, evaluated, dt, now);
 
   renderCat(ctx, cat.pose, skin, {
     x: cat.x,
