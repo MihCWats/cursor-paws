@@ -7,7 +7,9 @@ import { createBasePose, lerpPose } from './engine/skeleton.js';
 import { evaluateClip, gaitCycleLength, getClip } from './engine/animations.js';
 import { renderCat } from './engine/renderer.js';
 import { drawCharacterPawCursor } from './engine/paw_cursor.js';
-import { TAU, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic } from './engine/math3d.js';
+import {
+  TAU, COS_P, SIN_P, clamp, lerp, lerpAngle, wrapAngle, smoothstep, easeInOutCubic,
+} from './engine/math3d.js';
 import { CatSynth } from './audio/synth.js';
 
 const CANONICAL_FALL_YAW = Math.PI * 0.32;
@@ -68,6 +70,8 @@ const edgeBump = {
 };
 
 const pointer = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
+// The latest pointer report and the span it covers, so towing can glide between the uneven native updates
+const report = { fromX: pointer.x, fromY: pointer.y, at: 0, span: 20 };
 const cat = {
   x: window.innerWidth * 0.5 - 40,
   y: window.innerHeight * 0.5,
@@ -87,6 +91,7 @@ const cat = {
   scrollVel: 0,
   rollPhase: 0,
   dragging: false,
+  grip: null, // towing state while dragging (see updateDrag)
   primeTell: null, // { type: 'dizzy' | 'purr', timer: seconds }
   following: false,
   gaitPhase: 0,
@@ -124,13 +129,125 @@ function evaluateGait(dt, renderScale, now) {
 }
 
 /**
- * Moves the displayed pose to `evaluated`. Gaits and paw presses crossfade in briefly and are then
+ * Tows the pet along behind the pointer with its front paws hooked over it. The heading follows the
+ * path of the drag (measured over distance, so hand jitter can't twitch it) and swings round on a
+ * spring, while the body trails a little more the faster it is pulled, stretching out its arms.
+ */
+function updateDrag(dt, renderScale, now) {
+  const hold = 34 * scale; // arm's length from the body to the paws
+  const memory = 46 * scale; // how much recent travel decides the heading
+  // Camera tilt flattens downward reach; when heading up, hang back so the body doesn't cover the pointer
+  const flat = (yaw) => 0.87 - 0.39 * Math.sin(yaw);
+
+  const glide = clamp((now - report.at) / report.span, 0, 1);
+  const px = lerp(report.fromX, pointer.x, glide);
+  const py = lerp(report.fromY, pointer.y, glide);
+
+  if (!cat.grip) {
+    cat.grip = {
+      x: cat.x + Math.cos(cat.yaw) * hold,
+      y: cat.y + Math.sin(cat.yaw) * hold * flat(cat.yaw),
+      px,
+      py,
+      vx: 0,
+      vy: 0,
+      pathX: Math.cos(cat.yaw) * memory,
+      pathY: Math.sin(cat.yaw) * memory * 0.75,
+      spin: 0,
+      chasing: false,
+      rumpX: 0, // smoothed velocity of the hindquarters, for foot placement
+      rumpY: 0,
+      opts: null,
+    };
+  }
+  const g = cat.grip;
+
+  // Follow the pointer's smoothed velocity, plus a gentle pull back toward it
+  const mx = px - g.px;
+  const my = py - g.py;
+  g.px = px;
+  g.py = py;
+  const track = 1 - Math.exp(-16 * dt);
+  g.vx = lerp(g.vx, mx / dt, track);
+  g.vy = lerp(g.vy, my / dt, track);
+  let pull = Math.hypot(g.vx, g.vy);
+  if (pull > 1600) {
+    g.vx *= 1600 / pull;
+    g.vy *= 1600 / pull;
+    pull = 1600;
+  }
+  const trail = (13 * scale) / (pull + 320);
+  const offX = px - g.vx * trail - g.x;
+  const offY = py - g.vy * trail - g.y;
+  const off = Math.hypot(offX, offY);
+  const fix = off > 0.01 ? Math.min(off * track, 1250 * dt) / off : 0;
+  g.x += g.vx * dt + offX * fix;
+  g.y += g.vy * dt + offY * fix;
+  // When the pointer stops dead, stop with it rather than coasting past
+  const past = pull > 1 ? ((g.x - px) * g.vx + (g.y - py) * g.vy) / pull - 5 * scale : 0;
+  if (past > 0) {
+    g.x -= (g.vx / pull) * past;
+    g.y -= (g.vy / pull) * past;
+  }
+  g.chasing = off > (g.chasing ? 20 : 44) * scale; // too far to hold on: run to catch up first
+
+  const keep = Math.exp(-Math.hypot(mx, my) / memory);
+  g.pathX = g.pathX * keep + mx;
+  g.pathY = g.pathY * keep + my;
+  const aimX = g.chasing ? px - cat.x : g.pathX;
+  const aimY = g.chasing ? py - cat.y : g.pathY;
+  let diff = 0;
+  if (Math.hypot(aimX, aimY) > 10 * scale) {
+    diff = wrapAngle(Math.atan2(aimY / (aimY < 0 ? 0.95 : 0.55), aimX) - cat.yaw);
+    // On an about-turn, swing round through the front so you see its face rather than its back
+    if (Math.abs(diff) > 2.2 && wrapAngle(Math.PI / 2 - cat.yaw) * diff < 0) diff -= Math.sign(diff) * TAU;
+  }
+  const prevYaw = cat.yaw;
+  const h = Math.min(dt, 1 / 30); // keeps the spring steady through slow frames
+  g.spin = clamp(g.spin + (diff * 150 - g.spin * 20) * h, -9.5, 9.5);
+  cat.yaw = wrapAngle(cat.yaw + g.spin * h);
+
+  const cos = Math.cos(cat.yaw);
+  const sin = Math.sin(cat.yaw);
+  const prevX = cat.x;
+  const prevY = cat.y;
+  const rump = 9 * renderScale;
+  const prevRumpX = prevX - Math.cos(prevYaw) * rump;
+  const prevRumpY = prevY - Math.sin(prevYaw) * rump * SIN_P;
+  cat.x = g.x - cos * hold;
+  cat.y = g.y - sin * hold * flat(cat.yaw);
+  cat.vx = lerp(cat.vx, (cat.x - prevX) / dt, 1 - Math.exp(-30 * dt));
+  cat.vy = lerp(cat.vy, (cat.y - prevY) / dt, 1 - Math.exp(-30 * dt));
+  const settle = 1 - Math.exp(-26 * dt);
+  g.rumpX = lerp(g.rumpX, (cat.x - cos * rump - prevRumpX) / dt, settle);
+  g.rumpY = lerp(g.rumpY, (cat.y - sin * rump * SIN_P - prevRumpY) / dt, settle);
+  if (g.chasing) return;
+
+  // Hind paws step whichever way the rump is really going: forward, sideways round a turn, or backward
+  const floorX = g.rumpX / renderScale;
+  const floorZ = (g.rumpY * 1.5) / renderScale;
+  const pace = Math.hypot(floorX, floorZ);
+  const intensity = clamp(pace / 300, 0, 1);
+  const stepX = pace > 1 ? (floorX * cos + floorZ * sin) / pace : 1;
+  const stepZ = pace > 1 ? (floorZ * cos - floorX * sin) / pace : 0;
+  cat.gaitPhase = (cat.gaitPhase + Math.min(5.5, pace / gaitCycleLength('drag', intensity)) * dt) % 1;
+
+  // Place the paws on the real pointer, raising them when it is up-screen
+  const dx = (pointer.x - cat.x) / renderScale;
+  const dy = (pointer.y - cat.y) / renderScale;
+  const reach = clamp(dx * cos + (dy / flat(cat.yaw)) * sin, 21, 34);
+  g.opts = { intensity, stepX, stepZ, turn: g.spin / 8, reach, gripY: (reach * sin * SIN_P - dy) / COS_P };
+}
+
+/**
+ * Moves the displayed pose to `evaluated`. Gaits, drags and paw presses crossfade in briefly and are then
  * shown exactly, since continuous smoothing would swallow quick steps and strikes; slower clips ease in.
  */
 function applyPose(clip, evaluated, dt, now) {
   const isPaw = PAW_CLIPS.has(clip);
-  if (isPaw || clip === 'walk' || clip === 'run') {
-    const sameGait = !isPaw && (cat.posedClip === 'walk' || cat.posedClip === 'run');
+  const isGait = clip === 'walk' || clip === 'run';
+  if (isPaw || isGait || clip === 'drag') {
+    const sameGait = isGait && (cat.posedClip === 'walk' || cat.posedClip === 'run');
     if (clip !== cat.posedClip && !sameGait) {
       cat.fadeFrom = cat.pose;
       cat.fadeTime = 0;
@@ -446,8 +563,8 @@ async function connectTauriEvents() {
     resize();
     const lx = x / dpr;
     const ly = y / dpr;
-    pointer.x = lx;
-    pointer.y = ly;
+    pointer.x = report.fromX = lx;
+    pointer.y = report.fromY = ly;
     edgeBump.phase = 0;
     if (catHideState === 'shown') {
       // Bring the pet smoothly onto the new monitor right next to where your cursor entered!
@@ -455,6 +572,7 @@ async function connectTauriEvents() {
       cat.y = clamp(ly - Math.sin(cat.yaw) * 44 * scale, 24, Math.max(24, window.innerHeight - 24));
       cat.idleSeconds = 0;
       cat.sleepAnchor = null;
+      cat.grip = null; // re-grab at the new position if mid-drag
       prevCatRect = null;
     }
   });
@@ -490,6 +608,10 @@ async function connectTauriEvents() {
         }
       }
     }
+    report.fromX = pointer.x;
+    report.fromY = pointer.y;
+    report.span = clamp(now - report.at, 8, 40);
+    report.at = now;
     pointer.x = lx;
     pointer.y = ly;
   });
@@ -854,7 +976,13 @@ function loop(now) {
   const dx = goalX - cat.x;
   const dy = goalY - cat.y;
   const dist = Math.hypot(dx, dy);
-  const stopRadius = cat.dragging ? 28 * scale : 42 * scale;
+  const stopRadius = 42 * scale;
+  if (!cat.dragging && cat.grip) {
+    // Let go gently instead of sliding on past the pointer
+    cat.grip = null;
+    cat.vx *= 0.25;
+    cat.vy *= 0.25;
+  }
 
   const isRestingAsleep =
     (cat.clip === 'sleep' || cat.clip === 'lieDown') &&
@@ -862,34 +990,13 @@ function loop(now) {
     Math.hypot(pointer.x - cat.sleepAnchor.x, pointer.y - cat.sleepAnchor.y) < WAKE_MOVE_DIST;
 
   const canMove = !isRestingAsleep && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
-  const isPressing = PAW_CLIPS.has(cat.oneShot);
+  const isPressing = !cat.dragging && PAW_CLIPS.has(cat.oneShot);
   // A little slack before setting off again, so tiny pointer jitters don't cause stutter-steps
   cat.following = canMove && !cat.dragging && dist > stopRadius + (cat.following ? 0 : 7 * scale);
   let speed = 0;
 
   if (cat.dragging) {
-    // Stay glued right behind the cursor with zero max-speed lag so front paws never fall behind!
-    const dragOffset = 22 * scale;
-    const prevX = cat.x;
-    const prevY = cat.y;
-    if (dist > 4) {
-      cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-24 * dt));
-    }
-    const anchorX = goalX - Math.cos(cat.yaw) * dragOffset;
-    const anchorY = goalY - Math.sin(cat.yaw) * dragOffset;
-    const snap = 1 - Math.exp(-34 * dt);
-    cat.x = lerp(cat.x, anchorX, snap);
-    cat.y = lerp(cat.y, anchorY, snap);
-    // Hard tether clamp so even an instant flick across the screen never leaves the cat behind
-    const remDx = goalX - cat.x;
-    const remDy = goalY - cat.y;
-    const remDist = Math.hypot(remDx, remDy);
-    if (remDist > dragOffset + 8) {
-      cat.x = goalX - (remDx / remDist) * (dragOffset + 8);
-      cat.y = goalY - (remDy / remDist) * (dragOffset + 8);
-    }
-    cat.vx = (cat.x - prevX) / Math.max(0.008, dt);
-    cat.vy = (cat.y - prevY) / Math.max(0.008, dt);
+    updateDrag(dt, renderScale, now);
     speed = Math.hypot(cat.vx, cat.vy);
     cat.idleSeconds = 0;
   } else if (cat.following) {
@@ -964,12 +1071,10 @@ function loop(now) {
     }
     if (isPressing) clipOpts = { reach: clamp(dist / renderScale, 21, 29) }; // land on the pointer when it's in reach
     if (cat.oneShotTime >= def.duration) cat.oneShot = null;
-  } else if (cat.dragging) {
+  } else if (cat.dragging && !cat.grip.chasing) {
     targetClip = 'drag';
-    // Back paws scamper in proportion to drag speed (calm when paused mid-drag, zippy when dragging fast!)
-    const pace = speed > 14 ? clamp(0.6 + speed / 210, 0.7, 2.8) : 0.15;
-    cat.clipTime += dt * pace;
-    targetU = (cat.clipTime / getClip('drag').duration) % 1;
+    targetU = cat.gaitPhase;
+    clipOpts = cat.grip.opts;
   } else if (speed > 24) {
     gaitPose = evaluateGait(dt, renderScale, now);
     targetClip = cat.gaitRun > 0.5 ? 'run' : 'walk';

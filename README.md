@@ -33,7 +33,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
   - **Character-Matched Cat Paw:** Sculpted 4-toe plush paw centered right on the click hotspot, automatically matching your active pet's real paw fur, toe beans, and contrast rim.
   - **Normal Pointer:** Keep your standard OS cursor anytime.
 - **Expressive 3D Procedural Reactions**
-  - Move & Chase (`Walk` / `Run`), Left / Right / Middle Click (`Left Paw`, `Right Paw`, `Bear-Hug Both Paws`), Drag (`Drag` tightly tethered), Scroll Wheel (`Smooth Rolling Fur-Ball`), Gentle Petting Wiggle (`Purr & Hearts`), Hard Shake / Fast Circles (`Spin & Fall` with orbiting stars & vertigo spiral eyes), and Idle (`Sit` → `Lie Down` → `Sleep` with a `64px` anti-bump wake deadzone).
+  - Move & Chase (`Walk` / `Run`), Left / Right / Middle Click (`Left Paw`, `Right Paw`, `Bear-Hug Both Paws`), Drag (`Drag` with both front paws hooked over the pointer while the hind legs trot along), Scroll Wheel (`Smooth Rolling Fur-Ball`), Gentle Petting Wiggle (`Purr & Hearts`), Hard Shake / Fast Circles (`Spin & Fall` with orbiting stars & vertigo spiral eyes), and Idle (`Sit` → `Lie Down` → `Sleep` with a `64px` anti-bump wake deadzone).
 - **Quick Hide & Scurry (Mouse-Only, Zero App Conflicts)**
   - **Double-bump the top screen edge** (or left-click the system tray icon) to send your pet scurrying off-screen—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet right back!
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**

@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-paws"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",

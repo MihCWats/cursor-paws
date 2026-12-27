@@ -39,6 +39,11 @@ function placePaw(p, key, x, y, z) {
 
 // Stride geometry per gait. `duty` is the share of the cycle a paw spends on the floor.
 function gaitShape(clipId, intensity) {
+  if (clipId === 'drag') {
+    // Hind paws only: steps shrink to nothing as the pet comes to rest
+    const moving = clamp(intensity * 5, 0, 1);
+    return { stride: 7.6 * moving + 5.4 * intensity + 0.01, duty: lerp(0.60, 0.42, intensity), lift: 3.4 * moving + 2.6 * intensity };
+  }
   return clipId === 'run'
     ? { stride: lerp(12.4, 15.2, intensity), duty: 0.34, lift: lerp(5.0, 6.6, intensity) }
     : { stride: lerp(6.4, 9.8, intensity), duty: lerp(0.62, 0.54, intensity), lift: lerp(3.6, 5.6, intensity) };
@@ -178,8 +183,9 @@ function applySleepCurl(p, w, breathPhase = 0, curlDir = 1) {
 
 /**
  * Evaluates a clip at normalized progress `u` in [0, 1] (and optional continuous time `t`).
- * `opts.intensity` (0..1) and `opts.strideScale` shape walk/run; `opts.reach` is how far ahead
- * (in rig units) a paw press lands.
+ * `opts.intensity` (0..1) and `opts.strideScale` shape walk/run/drag; `opts.reach` is how far ahead
+ * (in rig units) a paw press or drag grip lands; `opts.gripY` is the grip's height, `opts.turn`
+ * (-1..1) bends a drag into its turn, and `opts.stepX/stepZ` is the direction its hind paws step in.
  */
 export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1, opts = {}) {
   const p = createBasePose();
@@ -557,39 +563,62 @@ export function evaluateClip(clipId, u, continuousTime = 0, curlDir = 1, opts = 
     }
 
     case 'drag': {
-      // Energetic play-bow / active paw-paddling drag stance (low chest, high bouncy rump, upright tail!)
+      // Both front paws hooked over the prize at arm's length while the hind legs trot along behind
       const a = u * TAU;
-      p.pelvisY = 18.2 + Math.abs(Math.sin(a)) * 1.1;
-      p.midY = 14.4;
-      p.chestY = 11.0;
-      p.bodyPitch = -0.22;
-      p.bodyOffset.y = Math.abs(Math.sin(a)) * 1.2;
-      p.stretchX = 1.10;
-      p.squashY = 0.95;
+      const g = gaitShape('drag', intensity);
+      const moving = clamp(intensity * 5, 0, 1);
+      const still = 1 - moving;
+      const turn = clamp(opts.turn ?? 0, -1, 1);
+      const reach = opts.reach ?? 27;
+      const tug = clamp((reach - 27) / 6, -0.6, 1); // arms pulled long as the prize gets away
+      const gripY = clamp(opts.gripY ?? 0, PAW_Y + 0.9, 24);
+      const rear = (gripY - PAW_Y - 0.9) / 20; // rears up to reach a prize held high
 
-      // Alert head locked forward on what's being dragged, ears perked upright!
-      p.headOffset.x = 3.2;
-      p.headOffset.y = 0.4;
-      p.headPitch = 0.24;
-      p.earFlatten = 0.0;
+      // Alternating steps close up into a two-footed bunny hop at speed
+      const hop = smoothstep(0.35, 0.85, intensity);
+      const hindL = footfall(u, g);
+      const hindR = footfall(u + lerp(0.5, 0.12, hop), g);
+      const push = (hindL.y + hindR.y) * 0.5;
+      const sway = Math.sin(a + 0.4) * moving * (1 - hop);
+      const breath = Math.sin(t * 2.6) * still;
+      const wiggle = Math.sin(t * 5.2) * Math.max(0, Math.sin(t * 0.9)) * still; // playful rump shimmy when held still
+
+      p.pelvisY = 17.0 + push * 0.55 + breath * 0.2;
+      p.midY = 15.8 + push * 0.2 + breath * 0.35;
+      p.chestY = 15.4 - tug * 0.9 + breath * 0.3;
+      p.bodyOffset.x = 1.2 + tug * 2.4;
+      p.bodyOffset.z = sway * 0.6 + wiggle * 0.8;
+      p.bodyPitch = -0.07 - tug * 0.06 - push * 0.012 + rear * 0.34;
+      p.bodyRoll = turn * 0.15 + sway * 0.06 + wiggle * 0.05;
+      p.spineCurlZ = turn * 0.5;
+      p.stretchX = 1.03 + tug * 0.05 + hop * Math.sin(a) * 0.035;
+      p.squashY = 0.98 - tug * 0.02;
+
+      // Chin up and eyes on the prize
+      p.headOffset.x = -0.6 + tug * 1.2;
+      p.headOffset.y = 1.6 - push * 0.25;
+      p.headPitch = 0.08 + push * 0.01 - rear * 0.12;
+      p.headYaw = turn * 0.12;
+      p.headRoll = -p.bodyRoll * 0.6 + Math.sin(t * 1.3) * 0.07 * still;
+      p.earFlatten = 0.30 * intensity;
       p.eyeMood = 'wide';
 
-      // Front paws stay steady & outstretched forward gripping what's being dragged!
-      p.legs.FL.paw = { x: 14.4, y: 2.8, z: -3.2 };
-      p.legs.FR.paw = { x: 14.4, y: 2.8, z: 3.2 };
+      p.tailBasePitch = lerp(1.05, 0.72, intensity) + push * 0.02;
+      p.tailBaseYaw = -turn * 0.35;
+      p.tailWaveAmp = lerp(0.26, 0.16, intensity);
+      p.tailWavePhase = t * lerp(3.2, 7, intensity);
 
-      // Only the back paws take quick bouncy scampering steps to push/keep up!
-      const stepL = Math.sin(a);
-      const stepR = Math.sin(a + Math.PI);
-      p.legs.BL.paw = { x: -9.8 + stepL * 5.6, y: 2.8 + Math.max(0, Math.cos(a)) * 4.5, z: -4.6 };
-      p.legs.BR.paw = { x: -9.8 + stepR * 5.6, y: 2.8 + Math.max(0, Math.cos(a + Math.PI)) * 4.5, z: 4.6 };
-
-      // Tail popped straight up vertically with playful tip curl!
-      p.tailBasePitch = 1.12;
-      p.tailCurlPitch = 0.08;
-      p.tailWaveAmp = 0.24;
-      p.tailWavePhase = a * 2;
-      p.shadowScaleX = 1.16;
+      const pat = Math.max(0, Math.sin(a * 2)) * 0.7 * moving;
+      placePaw(p, 'FL', reach, gripY + pat, -2.7);
+      placePaw(p, 'FR', reach, gripY + 0.7 * moving - pat, 2.7);
+      const stepX = opts.stepX ?? 1;
+      const stepZ = (opts.stepZ ?? 0) * 0.8; // slightly shorter sideways so the legs don't cross
+      placePaw(p, 'BL', -9.0 + hindL.x * stepX, PAW_Y + hindL.y, -4.6 + hindL.x * stepZ);
+      placePaw(p, 'BR', -9.0 + hindR.x * stepX, PAW_Y + hindR.y, 4.6 + hindR.x * stepZ);
+      p.legs.BL.kneeBias.x = -1.4 + hindL.swing * 1.8;
+      p.legs.BR.kneeBias.x = -1.4 + hindR.swing * 1.8;
+      p.legs.FL.kneeBias.y = p.legs.FR.kneeBias.y = -0.8;
+      p.shadowScaleX = 1.12;
       break;
     }
   }
