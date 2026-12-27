@@ -74,6 +74,7 @@ let repaintDue = false; // something changed that should show right away, howeve
 // Cat-only hide/summon state (keeps active cursor pointer untouched!)
 // 'shown' | 'scurrying_out' | 'hidden' | 'scurrying_in'
 let catHideState = 'shown';
+let byItself = false; // it last left or came back by itself, for a full-screen video, and not because you asked
 let scurryTarget = { x: -100, y: 200 };
 let scurryElapsed = 0;
 let lastPointerMoveAt = performance.now();
@@ -338,7 +339,8 @@ function hideEdgeNear(x, y) {
   return Object.keys(gaps).reduce((a, b) => (gaps[b] < gaps[a] ? b : a));
 }
 
-function toggleCatHidden() {
+function toggleCatHidden(unasked = false) {
+  byItself = unasked;
   if (catHideState === 'shown' || catHideState === 'scurrying_in') {
     leaveScreen();
   } else if (cat.hiding.calledBack) {
@@ -409,7 +411,7 @@ function returnToScreen() {
   cat.oneShot = null;
   cat.idleSeconds = 0;
   flashHand(hand);
-  synth.playVoice(skin.voice, 1.06);
+  if (!byItself) synth.playVoice(skin.voice, 1.06);
   notifyTrayCatHidden(false);
 }
 
@@ -871,6 +873,12 @@ async function connectTauriEvents() {
     toggleCatHidden();
   });
 
+  // A full-screen video or game hid the pointer (true) or shows it again. If you hid the pet yourself it stays hidden
+  await listen('pet-away', (e) => {
+    const isAway = (catHideState === 'hidden' || catHideState === 'scurrying_out') && !cat.hiding.calledBack;
+    if (isAway !== Boolean(e.payload) && (!isAway || byItself)) toggleCatHidden(true);
+  });
+
   await listen('tray-set-hide-edge', (e) => {
     const mode = String(e.payload || 'top');
     if (['top', 'left', 'right', 'off'].includes(mode)) {
@@ -1078,7 +1086,7 @@ function renderHiding(dt, renderScale, now) {
     cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-16 * dt));
     cat.sleepCurlDir = Math.cos(cat.yaw) >= 0 ? 1 : -1;
     gone = dist < 26 + sprint * dt || scurryElapsed > 3;
-    if (dashing && !hiding.heard) synth.playRollTick(1);
+    if (dashing && !hiding.heard && !byItself) synth.playRollTick(1);
     hiding.heard = dashing;
   } else {
     const place = hidingPlace(hiding, window.innerWidth, window.innerHeight, renderScale);

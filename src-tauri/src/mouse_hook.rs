@@ -56,7 +56,7 @@ pub fn start_mouse_hook(app: AppHandle) {
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Graphics::Gdi::{
-        DeleteObject, GetBitmapBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint, BITMAP, MONITORINFO,
+        DeleteObject, GetBitmapBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint, BITMAP, HBITMAP, MONITORINFO,
         MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -74,11 +74,11 @@ pub fn start_mouse_hook(app: AppHandle) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetCursorInfo, GetCursorPos,
         GetForegroundWindow, GetIconInfo, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, LoadCursorW,
         SetWindowPos, SetWindowsHookExW, TranslateMessage, WindowFromPoint, CURSORINFO, CURSOR_SHOWING,
-        GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV,
+        GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
         HCURSOR, HHOOK, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEWHEEL, WS_EX_LAYERED,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEWHEEL, WS_CAPTION, WS_EX_LAYERED,
         WS_EX_TRANSPARENT,
     };
 
@@ -228,6 +228,17 @@ pub fn start_mouse_hook(app: AppHandle) {
         false
     }
 
+    /// Whether a window has the whole screen to itself, like a video or a game. A maximized one still has its title bar.
+    unsafe fn is_full_screen(hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+        let mut rc: RECT = std::mem::zeroed();
+        if hwnd.is_null() || GetWindowRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        let has_title_bar = GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION as isize == WS_CAPTION as isize;
+        let covers = rc.left <= x && rc.top <= y && rc.right >= x + w && rc.bottom >= y + h;
+        covers && !(has_title_bar && IsZoomed(hwnd) != 0)
+    }
+
     /// Our own pointer is drawn where Windows would show one of these. We make them see-through (see os_cursor.rs).
     const SHAPES: &[(usize, &str)] = &[
         (32512, "arrow"),
@@ -244,45 +255,52 @@ pub fn start_mouse_hook(app: AppHandle) {
         (32516, "arrow"),
     ];
 
-    /// Whether a pointer that isn't one of the above has anything to see. When in doubt it hasn't, so ours stays.
-    unsafe fn has_picture(cursor: HCURSOR) -> bool {
+    unsafe fn bitmap_bits(bitmap: HBITMAP) -> Vec<u8> {
+        let mut info: BITMAP = std::mem::zeroed();
+        if GetObjectW(bitmap, std::mem::size_of::<BITMAP>() as i32, &mut info as *mut BITMAP as _) == 0 {
+            return Vec::new();
+        }
+        let mut bits = vec![0u8; (info.bmWidthBytes * info.bmHeight).max(0) as usize];
+        let read = GetBitmapBits(bitmap, bits.len() as i32, bits.as_mut_ptr() as _).max(0) as usize;
+        bits.truncate(read);
+        bits
+    }
+
+    /// The name of a pointer that isn't one of the above, and whether it is blank. An app may hide the pointer with a
+    /// blank one, but it may also have copied one of ours. So when a black and white one is blank, ours stays.
+    unsafe fn name_other(cursor: HCURSOR) -> (&'static str, bool) {
         let mut info: ICONINFO = std::mem::zeroed();
         if GetIconInfo(cursor, &mut info) == 0 {
-            return false;
+            return ("arrow", false);
         }
-        let mut visible = !info.hbmColor.is_null();
-        if visible {
-            DeleteObject(info.hbmColor);
-        } else {
-            // Black and white: the upper half masks (1 = see-through), the lower half inverts (0 = nothing)
-            let mut bitmap: BITMAP = std::mem::zeroed();
-            let size = std::mem::size_of::<BITMAP>() as i32;
-            if GetObjectW(info.hbmMask, size, &mut bitmap as *mut BITMAP as _) != 0 {
-                let mut bits = vec![0u8; (bitmap.bmWidthBytes * bitmap.bmHeight).max(0) as usize];
-                let read = GetBitmapBits(info.hbmMask, bits.len() as i32, bits.as_mut_ptr() as _).max(0) as usize;
-                let (mask, invert) = bits[..read].split_at(read / 2);
-                visible = mask.iter().any(|b| *b != 0xFF) || invert.iter().any(|b| *b != 0);
-            }
-        }
+        let mask = bitmap_bits(info.hbmMask);
         DeleteObject(info.hbmMask);
-        visible
+        if !info.hbmColor.is_null() {
+            let color = bitmap_bits(info.hbmColor);
+            DeleteObject(info.hbmColor);
+            return ("own", mask.iter().all(|b| *b == 0xFF) && color.iter().all(|b| *b == 0));
+        }
+        // Black and white: the upper half masks (1 = see-through), the lower half inverts (0 = nothing)
+        let (mask, invert) = mask.split_at(mask.len() / 2);
+        let blank = mask.iter().all(|b| *b == 0xFF) && invert.iter().all(|b| *b == 0);
+        (if blank { "arrow" } else { "own" }, blank)
     }
 
     /// What Windows would show right now: one of `SHAPES`, "own" when the app brings its own pointer (that one is still
-    /// visible, so ours isn't needed), or "none" when the app hides it, like a video player does.
-    unsafe fn pointer_shape(last: &mut (HCURSOR, &'static str)) -> &'static str {
+    /// visible, so ours isn't needed), or "none" when the app hides it, like a video player does. And whether it is blank.
+    unsafe fn pointer_shape(last: &mut (HCURSOR, (&'static str, bool))) -> (&'static str, bool) {
         let mut info: CURSORINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
         if GetCursorInfo(&mut info) == 0 {
-            return "arrow";
+            return ("arrow", false);
         }
         if info.flags & CURSOR_SHOWING == 0 || info.hCursor.is_null() {
-            return "none";
+            return ("none", false);
         }
         if info.hCursor != last.0 {
             let standard = |id: usize| LoadCursorW(std::ptr::null_mut(), id as *const u16);
-            let name = SHAPES.iter().find(|(id, _)| standard(*id) == info.hCursor).map(|(_, name)| *name);
-            *last = (info.hCursor, name.unwrap_or_else(|| if has_picture(info.hCursor) { "own" } else { "arrow" }));
+            let known = SHAPES.iter().find(|(id, _)| standard(*id) == info.hCursor).map(|(_, name)| (*name, false));
+            *last = (info.hCursor, known.unwrap_or_else(|| name_other(info.hCursor)));
         }
         last.1
     }
@@ -339,8 +357,11 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut last_activity = Instant::now();
         let mut last_check = Instant::now();
         let mut last_raise = Instant::now();
-        let mut last_cursor: (HCURSOR, &'static str) = (std::ptr::null_mut(), "arrow");
+        let mut last_cursor = (std::ptr::null_mut(), ("arrow", false));
         let mut shape = "arrow";
+        // A full-screen video or game that hides the pointer has the screen to itself: the pet leaves until it shows again
+        let mut pet_away = false;
+        let mut away_since: Option<Instant> = None; // when that was about to change
         // Looked up once: asking for it takes a round trip through the main thread, and it never changes
         let mut overlay_hwnd: Option<HWND> = None;
 
@@ -443,7 +464,8 @@ pub fn start_mouse_hook(app: AppHandle) {
                 prev_r = r;
                 prev_m = m;
 
-                let next_shape = pointer_shape(&mut last_cursor);
+                let (named, blank) = pointer_shape(&mut last_cursor);
+                let next_shape = if blank && pet_away { "none" } else { named };
                 if next_shape != shape {
                     shape = next_shape;
                     tell(&app, "pet-shape", shape);
@@ -529,6 +551,16 @@ pub fn start_mouse_hook(app: AppHandle) {
                     }
 
                     crate::os_cursor::set_temp_suspended(need_real_cursor);
+
+                    let hidden = shape == "none" && !blank || blank && last_activity.elapsed() > Duration::from_millis(2500);
+                    let leave = hidden && is_full_screen(GetAncestor(WindowFromPoint(cur_pt), GA_ROOT), cur_mon);
+                    if leave == pet_away {
+                        away_since = None;
+                    } else if away_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(if leave { 400 } else { 100 }) {
+                        pet_away = leave;
+                        away_since = None;
+                        tell(&app, "pet-away", pet_away);
+                    }
                 }
             }
 
