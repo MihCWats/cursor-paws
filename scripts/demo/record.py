@@ -1,6 +1,7 @@
 """Records the README demo from the real app code: an MP4 (1080p60) and a looping GIF.
 
     python scripts/demo/record.py [output folder]
+    python scripts/demo/record.py --pictures        (redraws the two pictures in assets/)
 
 stage.html runs src/overlay.js on a virtual clock and plays the scenes frame by frame, so nothing is
 dropped however slow the computer is. Needs Python with Pillow and numpy, and Edge or Chrome (which encodes the video).
@@ -119,10 +120,10 @@ def make_handler(take):
     return Handler
 
 
-def shoot(query, tries=3):
+def shoot(query, page="stage.html", tries=3):
     """Plays the whole film once in a hidden browser and returns what it sent back."""
     for _ in range(tries):
-        take = play(query)
+        take = play(query, page)
         if take.error:
             sys.exit(f"The stage failed: {take.error}")
         if take.finished.is_set():
@@ -131,7 +132,7 @@ def shoot(query, tries=3):
     sys.exit("The stage did not finish.")
 
 
-def play(query, patience=20):
+def play(query, page, patience=20):
     """One attempt. Gives up when nothing has arrived for `patience` seconds."""
     browser = next((b for b in BROWSERS if Path(b).exists()), None) or shutil.which("google-chrome") or shutil.which("chromium")
     if not browser:
@@ -140,7 +141,7 @@ def play(query, patience=20):
     server = Server(("127.0.0.1", 0), make_handler(take))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     profile = tempfile.mkdtemp(prefix="cursor-paws-demo-")
-    url = f"http://127.0.0.1:{server.server_port}/scripts/demo/stage.html?{urllib.parse.urlencode(query)}"
+    url = f"http://127.0.0.1:{server.server_port}/scripts/demo/{page}?{urllib.parse.urlencode(query)}"
     process = subprocess.Popen(
         [browser, "--headless=new", f"--user-data-dir={profile}", "--no-first-run", "--window-size=1280,900",
          "--disable-background-timer-throttling", "--disable-renderer-backgrounding", url],
@@ -253,7 +254,16 @@ def write_gif(path, frames, fps):
                    optimize=True, disposal=1)
 
 
+def draw_pictures():
+    for name, data in zip(("characters", "reactions"), shoot({}, "pictures.html").frames):
+        path = ROOT / "assets" / f"showcase-{name}.png"
+        Image.open(io.BytesIO(data)).save(path, optimize=True)
+        print(f"{path}  {path.stat().st_size / 1e3:.0f} KB")
+
+
 def main():
+    if "--pictures" in sys.argv[1:]:
+        return draw_pictures()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     out.mkdir(parents=True, exist_ok=True)
 

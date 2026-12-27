@@ -15,7 +15,12 @@ Cursor Paws intentionally has **zero frontend build tools or npm dependencies**�
 │       ├── math3d.js       # 3D Euler rotations, isometric projection, easing
 │       ├── skeleton.js     # Multi-species 3D articulated rig & pose blending
 │       ├── animations.js   # Procedural animation clips
+│       ├── roll.js         # Scroll somersault
+│       ├── petting.js      # Notices strokes, purring & stomping
+│       ├── wake.js         # Stretching, or jumping awake
+│       ├── hiding.js       # Dashing off-screen & peeking back in
 │       ├── renderer.js     # Plush 2D Canvas renderer, accessories & FX
+│       ├── pointers.js     # Laser dot, paw & plain dot: motion, presses & what is under them
 │       ├── paw_cursor.js   # Character-matched sculpted paw cursor renderer
 │       └── skins.js        # Built-in 11 handcrafted plush characters
 ├── src-tauri/
@@ -27,7 +32,7 @@ Cursor Paws intentionally has **zero frontend build tools or npm dependencies**�
 │       ├── cursor_guard.rs # Windows helper that restores the cursor if the pet is force-closed
 │       └── autostart.rs    # Zero-dep Launch at Startup (Windows Registry / macOS LaunchAgent)
 └── scripts/
-    ├── demo/               # Records the README demo (MP4 + GIF) from the real app code
+    ├── demo/               # Records the README demo (MP4 + GIF) & pictures from the real app code
     ├── generate_icons.py   # Procedural icon generator (PNG/ICO/ICNS)
     └── prepare_dist.py     # Copies overlay frontend assets into dist/ for Tauri
 ```

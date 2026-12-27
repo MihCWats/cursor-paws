@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<!-- The two README pictures, drawn by the app's own code. `python scripts/demo/record.py --pictures` saves them. -->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Cursor Paws pictures</title>
+</head>
+<body>
+<script type="module">
+import { evaluateClip } from '/src/engine/animations.js';
+import { createHiding, hidingPlace, hidingPose, startReturning, stepHiding } from '/src/engine/hiding.js';
+import { drawPaw } from '/src/engine/paw_cursor.js';
+import { beginPetting, createPetting, pettingPose, stepPetting, strokePetting } from '/src/engine/petting.js';
+import { createHand, drawHand, stepHand } from '/src/engine/pointers.js';
+import { renderCat } from '/src/engine/renderer.js';
+import { createRoll, pushRoll, rollPose, stepRoll } from '/src/engine/roll.js';
+import { SKINS, getSkin, normalizeSkin } from '/src/engine/skins.js';
+import { createWake, startWake, stepWake, wakePose } from '/src/engine/wake.js';
+
+const FONT = '"Segoe UI", system-ui, -apple-system, sans-serif';
+const W = 1600;
+const INK = '#2b211a';
+const SOFT = '#7b6a5c';
+const send = (path, body) => fetch(path, { method: 'POST', body });
+const fail = (error) => send('/done', JSON.stringify({ error: String(error?.stack || error) }));
+addEventListener('error', (e) => fail(e.error || e.message));
+addEventListener('unhandledrejection', (e) => fail(e.reason));
+
+const skinOf = (id) => normalizeSkin(getSkin(id));
+const idle = (t = 0) => evaluateClip('idle', 0, t, 1);
+
+function picture(height, title, subtitle) {
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = height;
+  document.body.append(canvas);
+  const g = canvas.getContext('2d');
+  g.beginPath();
+  g.roundRect(0, 0, W, height, 36);
+  g.clip();
+  g.fillStyle = '#fff1dc';
+  g.fillRect(0, 0, W, height);
+  g.fillStyle = '#efdfc9';
+  for (let y = 20; y < height; y += 40) {
+    for (let x = 20; x < W; x += 40) {
+      g.beginPath();
+      g.arc(x, y, 2.2, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+  write(g, title, W / 2, 66, `800 44px ${FONT}`, INK);
+  write(g, subtitle, W / 2, 114, `500 22px ${FONT}`, SOFT);
+  return { canvas, g };
+}
+
+function write(g, text, x, y, font, color) {
+  g.font = font;
+  g.fillStyle = color;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(text, x, y);
+}
+
+function card(g, x, y, w, h, color) {
+  g.save();
+  g.shadowColor = 'rgba(90, 60, 30, 0.13)';
+  g.shadowBlur = 18;
+  g.shadowOffsetY = 5;
+  g.beginPath();
+  g.roundRect(x, y, w, h, 24);
+  g.fillStyle = color;
+  g.fill();
+  g.restore();
+}
+
+const pet = (g, pose, id, x, y, yaw, scale = 2.75) =>
+  renderCat(g, pose, skinOf(id), { x, y, scale, yaw, showShadow: false, showFx: true, stickerOutline: false });
+
+function pointer(g, toy, id, x, y, state = {}, from = null, size = 1.45) {
+  const hand = createHand(0, 0);
+  if (from) {
+    for (let i = 0; i <= 5; i++) stepHand(hand, from[0] * (1 - i / 5), from[1] * (1 - i / 5), 1 / 60);
+  }
+  Object.assign(hand, { tilt: 0, press: 0, pressSpeed: 0, ring: 1 }, state);
+  g.save();
+  g.translate(x, y);
+  g.scale(size, size);
+  drawHand(g, hand, toy, skinOf(id));
+  g.restore();
+}
+
+function characters() {
+  const { canvas, g } = picture(760, `${SKINS.length} characters, each with its own paw`, 'Windows & macOS  ·  One small app  ·  Red laser dot or matching paw as your pointer');
+  const [w, h, gap] = [236, 270, 20];
+  const colors = ['#ffffff', '#e3f1ff', '#ffe4ee', '#ddf3e6', '#e9e6ff', '#fff6d3', '#ffffff', '#e3f1ff', '#ddf3e6', '#ffe9dd', '#e9e6ff'];
+  SKINS.forEach((skin, i) => {
+    const row = i < 6 ? 0 : 1;
+    const [n, count] = row ? [i - 6, SKINS.length - 6] : [i, 6];
+    const x = W / 2 - (count * (w + gap) - gap) / 2 + n * (w + gap);
+    const y = 158 + row * (h + gap);
+    card(g, x, y, w, h, colors[i]);
+    const sits = i % 3 === 1;
+    pet(g, sits ? evaluateClip('sit', 0.1, 0.4, 1) : idle(0.6 + i * 0.7), skin.id, x + (sits ? 108 : 98), y + 206, Math.PI * (sits ? 0.3 : 0.24), 2.65);
+    drawPaw(g, x + w - 40, y + 42, skinOf(skin.id), { size: 1.3, tilt: 0.14 });
+    write(g, skin.name, x + w / 2, y + h - 30, `700 21px ${FONT}`, INK);
+  });
+  return canvas;
+}
+
+function reactions() {
+  const { canvas, g } = picture(790, 'Reacts to everything you do', 'How gentle or wild you are with the mouse decides what it does');
+  const [w, h, gap] = [284, 290, 20];
+  const scenes = [
+    ['Move', 'Strolls and sprints with you', '#ffffff', (x, y) => {
+      pet(g, evaluateClip('run', 0.08, 0.3, 1, { intensity: 0.8 }), 'marmalade', x + 118, y + 176, 0.32);
+      pointer(g, 'laser', 'marmalade', x + 246, y + 176, {}, [-40, -7]);
+    }],
+    ['Click', 'Pounces on your pointer', '#ffe9dd', (x, y) => {
+      pet(g, evaluateClip('leftPaw', 0.5, 0.3, 1, { reach: 28 }), 'fox', x + 104, y + 160, Math.PI * 0.2);
+      pointer(g, 'paw', 'fox', x + 206, y + 196, { press: 1 });
+    }],
+    ['Drag', 'Holds on and trots along', '#ddf3e6', (x, y) => {
+      pet(g, evaluateClip('drag', 0.3, 0.3, 1, {}), 'siamese', x + 112, y + 160, Math.PI * 0.18);
+      pointer(g, 'paw', 'siamese', x + 194, y + 183, { grab: 1, press: 0.8, tilt: 0.25 });
+    }],
+    ['Scroll', 'Tumbles as fast as you go', '#e9e6ff', (x, y) => {
+      const roll = createRoll();
+      for (let i = 0; i < 26; i++) {
+        if (i % 5 === 0) pushRoll(roll, 1);
+        stepRoll(roll, 1 / 60);
+      }
+      pet(g, rollPose(idle(), roll, 0.4), 'smoke', x + 142, y + 194, 0.3);
+    }],
+    ['Stroke', 'Purrs and stomps its feet', '#ffe4ee', (x, y) => {
+      const love = createPetting();
+      beginPetting(love, 1);
+      for (let i = 0; i < 150; i++) {
+        strokePetting(love, 14);
+        stepPetting(love, 1 / 60, { x: 8, y: -6 }, true);
+      }
+      const base = idle();
+      base.fx.time = 2.45;
+      pet(g, pettingPose(base, love, Math.PI * 0.42), 'calico', x + 134, y + 198, Math.PI * 0.42);
+      pointer(g, 'paw', 'calico', x + 192, y + 190);
+    }],
+    ['Shake', 'Spins until it is dizzy', '#fff3c4', (x, y) => {
+      pet(g, evaluateClip('spinAndFall', 0.72, 1.1, 1), 'bear', x + 142, y + 184, Math.PI * 0.3);
+    }],
+    ['Rest', 'Naps when you do', '#2b3050', (x, y) => {
+      const pose = evaluateClip('sleep', 0.2, 5.55, 1);
+      pose.fx.time = 5.55;
+      pet(g, pose, 'marmalade', x + 122, y + 184, Math.PI * 0.28);
+    }],
+    ['Wake', 'Stretches, or jumps awake', '#ddf3e6', (x, y) => {
+      const wake = createWake();
+      startWake(wake, evaluateClip('sleep', 0.2, 0.4, 1), 'stretch', 1);
+      for (let i = 0; i < 50; i++) stepWake(wake, 1 / 60);
+      pet(g, wakePose(idle(), wake), 'puppy', x + 122, y + 178, Math.PI * 0.22);
+    }],
+    ['Hide', 'Dashes off, then peeks back in', '#e3f1ff', (x, y) => {
+      const hiding = createHiding();
+      startReturning(hiding, 'top', 122, 1);
+      for (let i = 0; i < 18; i++) stepHiding(hiding, 1 / 60);
+      const size = 2.9;
+      const place = hidingPlace(hiding, w, h, size);
+      g.save();
+      g.beginPath();
+      g.roundRect(x, y, w, h, 24);
+      g.clip();
+      g.translate(x + place.x, y + place.y);
+      g.rotate(Math.PI);
+      pet(g, hidingPose(idle(), hiding), 'bunny', 0, 0, place.yaw, size);
+      g.restore();
+      pointer(g, 'laser', 'bunny', x + 222, y + 96);
+    }],
+    ['Point', 'Shows links and text (Windows)', '#ffffff', (x, y) => {
+      const kinds = [['laser', { link: 1, shape: 'link' }], ['laser', { sign: 1, signKind: 'text' }], ['laser', { sign: 1, signKind: 'ew' }],
+        ['paw', { link: 1, shape: 'link' }], ['paw', { sign: 1, signKind: 'text' }], ['paw', { sign: 1, signKind: 'nwse' }]];
+      kinds.forEach(([toy, state], i) => pointer(g, toy, 'midnight', x + 62 + (i % 3) * 78, y + 72 + Math.floor(i / 3) * 80, state, null, 1.75));
+    }],
+  ];
+  scenes.forEach(([name, text, color, draw], i) => {
+    const x = W / 2 - (5 * (w + gap) - gap) / 2 + (i % 5) * (w + gap);
+    const y = 158 + Math.floor(i / 5) * (h + gap);
+    card(g, x, y, w, h, color);
+    draw(x, y);
+    const dark = color === '#2b3050';
+    write(g, name, x + w / 2, y + h - 58, `700 23px ${FONT}`, dark ? '#ffffff' : INK);
+    write(g, text, x + w / 2, y + h - 29, `500 17px ${FONT}`, dark ? '#b9bfdd' : SOFT);
+  });
+  return canvas;
+}
+
+const pictures = [characters(), reactions()];
+for (const [n, canvas] of pictures.entries()) {
+  await send(`/frame?n=${n}`, await new Promise((r) => canvas.toBlob(r, 'image/png')));
+}
+await send('/done', JSON.stringify({ pieces: pictures.length }));
+</script>
+</body>
+</html>
