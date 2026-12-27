@@ -225,6 +225,8 @@ pub fn start_mouse_hook(app: AppHandle) {
 
         let mut idle_ticks: u32 = 0;
         let mut sys_check_tick: u32 = 0;
+        // Looked up once: asking for it takes a round trip through the main thread, and it never changes
+        let mut overlay_hwnd: Option<HWND> = None;
 
         // Track active monitor bounds so the single lightweight overlay follows you across ALL monitors!
         let mut cur_mon = (0_i32, 0_i32, 1920_i32, 1080_i32);
@@ -326,10 +328,12 @@ pub fn start_mouse_hook(app: AppHandle) {
                 // a higher-Z-band Windows shell/elevated overlay (OpenWith, Start Menu, Snipping Tool,
                 // Task Manager, tray flyout, etc.) is sitting on top of our overlay under the cursor!
                 sys_check_tick = sys_check_tick.wrapping_add(1);
-                let overlay_hwnd: Option<HWND> = app
-                    .get_webview_window("overlay")
-                    .and_then(|ov| ov.hwnd().ok())
-                    .map(|h| h.0 as HWND);
+                if overlay_hwnd.is_none() {
+                    overlay_hwnd = app
+                        .get_webview_window("overlay")
+                        .and_then(|ov| ov.hwnd().ok())
+                        .map(|h| h.0 as HWND);
+                }
 
                 if sys_check_tick % 6 == 0 {
                     if let Some(ov_hwnd) = overlay_hwnd {

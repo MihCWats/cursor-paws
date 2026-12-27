@@ -25,6 +25,8 @@ const K = W / VIEW_W;
 const TAU = Math.PI * 2;
 const FONT = '"Segoe UI", system-ui, -apple-system, sans-serif';
 
+const realTimeout = window.setTimeout.bind(window);
+
 /** Sends one piece to record.py, again if the connection drops. Pieces are numbered, so a repeat does no harm. */
 async function post(path, body) {
   for (let tries = 1; ; tries++) {
@@ -32,7 +34,7 @@ async function post(path, body) {
       return await fetch(path, { method: 'POST', body, signal: AbortSignal.timeout(5000) });
     } catch (error) {
       if (tries === 6) throw error;
-      await new Promise((r) => setTimeout(r, 50 * tries));
+      await new Promise((r) => realTimeout(r, 50 * tries));
     }
   }
 }
@@ -41,10 +43,13 @@ addEventListener('error', (e) => fail(e.error || e.message));
 addEventListener('unhandledrejection', (e) => fail(e.reason));
 
 // ---- The app, on a clock that only moves when we say so ----
-const native = { fetch: window.fetch };
 let clock = 100000;
 let queued = [];
+let timers = [];
+let timerCount = 0;
 performance.now = () => clock;
+window.setTimeout = (cb, ms = 0) => { timers.push({ id: ++timerCount, at: clock + ms, cb }); return timerCount; };
+window.clearTimeout = (id) => { timers = timers.filter((timer) => timer.id !== id); };
 window.requestAnimationFrame = (cb) => queued.push(cb);
 window.cancelAnimationFrame = () => {};
 let seed = 7;
@@ -639,6 +644,9 @@ function advance() {
   const s = K * cam.z;
   overlayCtx.setTransform(s, 0, 0, s, W / 2 - cam.x * s, H / 2 - cam.y * s);
   clock += 1000 / FPS;
+  const due = timers.filter((timer) => timer.at <= clock);
+  timers = timers.filter((timer) => timer.at > clock);
+  for (const timer of due) timer.cb();
   const run = queued;
   queued = [];
   stepping = true;
@@ -687,7 +695,7 @@ for (const mark of film()) {
     const frame = new VideoFrame(stage, { timestamp: Math.round((index * 1e6) / FPS), duration: Math.round(1e6 / FPS) });
     video.encoder.encode(frame, { keyFrame: index % (FPS * 2) === 0 });
     frame.close();
-    while (video.encoder.encodeQueueSize > 4) await new Promise((r) => setTimeout(r, 2));
+    while (video.encoder.encodeQueueSize > 4) await new Promise((r) => realTimeout(r, 2));
   } else if (MODE === 'frames' && index % EVERY === 0) {
     drawFrame();
     await post(`/frame?n=${index / EVERY}`, await new Promise((r) => stage.toBlob(r, 'image/png')));

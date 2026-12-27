@@ -38,7 +38,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
   - **Double-bump the top screen edge** (or left-click the system tray icon) to send your pet scurrying off-screen—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet right back!
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
   - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
-  - Dirty-rect transparent compositing + adaptive FPS (`60fps` active → `24fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
+  - Dirty-rect transparent compositing + adaptive FPS (`60fps` active → `30fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
   - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Sound Effects (off by default), White Outline, Hide Edge, Cursor mode, and Launch at Startup.
 
 <p align="center">

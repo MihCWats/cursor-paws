@@ -15,6 +15,7 @@ import { CatSynth } from './audio/synth.js';
 const CANONICAL_FALL_YAW = Math.PI * 0.32;
 const COZY_REST_YAW_R = Math.PI * 0.28;
 const COZY_REST_YAW_L = Math.PI * 0.72;
+const REFRESH_SLACK = 5; // resting frames may come this much early, so each takes one screen refresh instead of two or three
 const WAKE_MOVE_DIST = 64;
 
 const PREFS_KEY = 'cursor-paws-prefs-v1';
@@ -55,6 +56,8 @@ if (typeof saved?.volume === 'number') synth.setVolume(saved.volume);
 
 let visible = true;
 let rafId = null;
+let frameTimer = null; // waits out the gap between frames while resting, instead of waking on every screen refresh
+let repaintDue = false; // something changed that should show right away, however deep the rest
 
 // Cat-only hide/summon state (keeps active cursor pointer untouched!)
 // 'shown' | 'scurrying_out' | 'hidden' | 'scurrying_in'
@@ -98,6 +101,7 @@ const cat = {
   gaitRun: 0, // 0 = walking, 1 = running, in between while changing gait
   fadeFrom: null, // pose being crossfaded out of when a crisp clip starts
   fadeTime: 0,
+  blendUntil: 0, // keeps frames smooth while the body eases into a new clip
   posedClip: 'idle',
   pose: createBasePose(),
 };
@@ -246,6 +250,7 @@ function updateDrag(dt, renderScale, now) {
 function applyPose(clip, evaluated, dt, now) {
   const isPaw = PAW_CLIPS.has(clip);
   const isGait = clip === 'walk' || clip === 'run';
+  if (clip !== cat.posedClip) cat.blendUntil = now + 400;
   if (isPaw || isGait || clip === 'drag') {
     const sameGait = isGait && (cat.posedClip === 'walk' || cat.posedClip === 'run');
     if (clip !== cat.posedClip && !sameGait) {
@@ -276,6 +281,7 @@ const cursorPaw = {
   squish: 0,
 };
 const laserTrail = [];
+const laserAt = { x: pointer.x, y: pointer.y }; // where the streak last reached
 let laserFlare = 0;
 
 const shakeHistory = [];
@@ -414,7 +420,11 @@ function resize() {
   prevCatRect = null;
   prevCursorRect = null;
 }
-window.addEventListener('resize', resize);
+window.addEventListener('resize', () => {
+  resize();
+  repaintDue = true;
+  wakeLoop();
+});
 resize();
 
 function triggerOneShot(clipId) {
@@ -524,22 +534,87 @@ function recordShake(x, y, now) {
 }
 
 function startLoop() {
-  if (rafId !== null) return;
+  if (rafId !== null || frameTimer !== null) return;
   lastRenderTime = performance.now();
   rafId = requestAnimationFrame(loop);
 }
 
 function stopLoop() {
-  if (rafId !== null) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
-  }
+  if (rafId !== null) cancelAnimationFrame(rafId);
+  if (frameTimer !== null) clearTimeout(frameTimer);
+  rafId = null;
+  frameTimer = null;
+}
+
+/** Runs the loop at the next screen refresh, cutting short any wait. Called whenever something happens. */
+function wakeLoop() {
+  if (!visible || rafId !== null) return;
+  if (frameTimer !== null) clearTimeout(frameTimer);
+  frameTimer = null;
+  rafId = requestAnimationFrame(loop);
+}
+
+/** Asks for the next frame, sleeping first when it isn't due for a while. */
+function scheduleFrame(interval) {
+  const spare = interval > 16 ? interval - (performance.now() - lastRenderTime) - REFRESH_SLACK : 0;
+  if (spare < 1) wakeLoop();
+  else if (rafId === null && frameTimer === null) frameTimer = setTimeout(wakeLoop, spare);
+}
+
+/** Resting near the pointer and only woken by a clear move, not by a small bump of the mouse. */
+function isRestingAsleep() {
+  return (
+    (cat.clip === 'sleep' || cat.clip === 'lieDown') &&
+    cat.sleepAnchor !== null &&
+    Math.hypot(pointer.x - cat.sleepAnchor.x, pointer.y - cat.sleepAnchor.y) < WAKE_MOVE_DIST
+  );
+}
+
+/** How far the pointer may be before the pet sets off, with a little slack so tiny jitters don't cause stutter-steps. */
+function followRadius() {
+  return (42 + (cat.following ? 0 : 7)) * scale;
+}
+
+/** Milliseconds between frames: smooth while anything moves, slower the deeper the rest. */
+function frameInterval(now) {
+  const pointerMoving = now - lastPointerMoveAt < 240;
+  const toyMoving =
+    cursorToy !== 'none' &&
+    (pointerMoving || cursorPaw.squish > 0.02 || laserFlare > 0.02 || laserTrail.length > 0);
+  // Nothing changes on screen while the pet is hidden and the pointer is still
+  if (catHideState === 'hidden') return toyMoving ? 16 : 1000;
+
+  const isActive =
+    toyMoving ||
+    catHideState !== 'shown' ||
+    cat.dragging ||
+    cat.oneShot !== null ||
+    now < cat.blendUntil ||
+    cat.clip === 'walk' ||
+    cat.clip === 'lieDown' ||
+    Math.abs(cat.scrollVel) > 0.14 ||
+    Math.hypot(cat.vx, cat.vy) > 12 ||
+    (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
+  if (isActive) return 16;
+  return cat.clip === 'sleep' ? 66 : 33;
+}
+
+function resetLaserTrail() {
+  laserTrail.length = 0;
+  laserAt.x = pointer.x;
+  laserAt.y = pointer.y;
 }
 
 async function connectTauriEvents() {
-  const listen = window.__TAURI__?.event?.listen;
+  const subscribe = window.__TAURI__?.event?.listen;
   const emit = window.__TAURI__?.event?.emit;
-  if (!listen) return;
+  if (!subscribe) return;
+  const listen = (name, handle) =>
+    subscribe(name, (e) => {
+      handle(e);
+      if (name !== 'pet-pointer') repaintDue = true;
+      wakeLoop();
+    });
 
   // Inform Rust immediately of all restored preferences so every tray checkmark & OS cursor syncs on startup!
   if (emit) {
@@ -565,6 +640,7 @@ async function connectTauriEvents() {
     const ly = y / dpr;
     pointer.x = report.fromX = lx;
     pointer.y = report.fromY = ly;
+    resetLaserTrail();
     edgeBump.phase = 0;
     if (catHideState === 'shown') {
       // Bring the pet smoothly onto the new monitor right next to where your cursor entered!
@@ -585,8 +661,8 @@ async function connectTauriEvents() {
     const ly = y / dpr;
     const now = performance.now();
     checkEdgeDoubleBump(lx, ly, now);
+    lastPointerMoveAt = now;
     if (Math.hypot(lx - pointer.x, ly - pointer.y) > 3) {
-      lastPointerMoveAt = now;
       if (catHideState === 'shown') {
         const resting = cat.clip === 'sleep' || cat.clip === 'lieDown';
         if (resting) {
@@ -677,7 +753,9 @@ async function connectTauriEvents() {
     const raw = String(e.payload || 'none');
     cursorToy = raw === 'yarn' ? 'paw' : raw;
     persistCurrentPrefs();
-    laserTrail.length = 0;
+    resetLaserTrail();
+    laserFlare = 0;
+    cursorPaw.squish = 0;
     if (prevCursorRect) {
       ctx.clearRect(prevCursorRect.x, prevCursorRect.y, prevCursorRect.w, prevCursorRect.h);
       prevCursorRect = null;
@@ -758,6 +836,7 @@ window.addEventListener('pointermove', (e) => {
   }
   pointer.x = e.clientX;
   pointer.y = e.clientY;
+  wakeLoop();
 });
 
 let lastRenderTime = performance.now();
@@ -770,6 +849,7 @@ function renderCursorToy(dt, now, allowSleepDim) {
   if (catHideState === 'hidden') {
     laserFlare *= Math.exp(-10 * dt);
     cursorPaw.squish *= Math.exp(-12 * dt);
+    resetLaserTrail();
     prevCursorRect = drawHiddenWhitePointer(ctx, pointer.x, pointer.y, Math.max(laserFlare, cursorPaw.squish));
     return;
   }
@@ -812,10 +892,12 @@ function renderCursorToy(dt, now, allowSleepDim) {
     laserFlare *= Math.exp(-10 * dt);
     const lx = pointer.x;
     const ly = pointer.y;
-    const last = laserTrail[laserTrail.length - 1];
-    if (!last || Math.hypot(lx - last.x, ly - last.y) > 2.5) {
+    if (Math.hypot(lx - laserAt.x, ly - laserAt.y) > 2.5) {
+      if (!laserTrail.length) laserTrail.push({ x: laserAt.x, y: laserAt.y, life: 0.14 });
       laserTrail.push({ x: lx, y: ly, life: 0.14 });
       if (laserTrail.length > 10) laserTrail.shift();
+      laserAt.x = lx;
+      laserAt.y = ly;
     }
     for (let i = laserTrail.length - 1; i >= 0; i--) {
       laserTrail[i].life -= dt;
@@ -849,24 +931,25 @@ function renderCursorToy(dt, now, allowSleepDim) {
 }
 
 function loop(now) {
-  if (!visible) {
-    rafId = null;
-    return;
+  rafId = null;
+  if (!visible) return;
+  try {
+    const interval = frameInterval(now);
+    if (repaintDue || now - lastRenderTime >= (interval > 16 ? interval - REFRESH_SLACK : interval)) {
+      repaintDue = false;
+      renderFrame(now);
+    }
+  } finally {
+    scheduleFrame(frameInterval(now)); // keep going even if one frame fails
   }
-  rafId = requestAnimationFrame(loop);
+}
 
-  const cursorRecentlyMoved = now - lastPointerMoveAt < 240;
+function renderFrame(now) {
+  const elapsedMs = now - lastRenderTime;
   const isScurrying = catHideState === 'scurrying_out' || catHideState === 'scurrying_in';
 
   // Ultra-low-CPU path when the cat is hidden off-screen (still keeps Laser/Paw cursor buttery smooth!)
   if (catHideState === 'hidden') {
-    const toyActive =
-      cursorToy !== 'none' &&
-      (cursorRecentlyMoved || cursorPaw.squish > 0.02 || laserFlare > 0.02 || laserTrail.length > 0);
-    const minHiddenInterval = toyActive ? 16 : cursorToy !== 'none' ? 41 : 120;
-    const elapsedMs = now - lastRenderTime;
-    if (elapsedMs < minHiddenInterval) return;
-
     const dt = Math.min(0.08, elapsedMs * 0.001);
     lastRenderTime = now;
 
@@ -882,23 +965,6 @@ function loop(now) {
     renderCursorToy(dt, now, false);
     return;
   }
-
-  const isActive =
-    isScurrying ||
-    cursorPaw.squish > 0.02 ||
-    laserFlare > 0.02 ||
-    laserTrail.length > 0 ||
-    cat.dragging ||
-    cat.oneShot !== null ||
-    cat.clip === 'walk' ||
-    cat.clip === 'lieDown' ||
-    Math.abs(cat.scrollVel) > 0.14 ||
-    Math.hypot(cat.vx, cat.vy) > 12 ||
-    Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > 42 * scale;
-
-  const minInterval = isActive ? 16 : cat.clip === 'sleep' ? 66 : 41;
-  const elapsedMs = now - lastRenderTime;
-  if (elapsedMs < minInterval) return;
 
   const dt = Math.min(0.08, elapsedMs * 0.001);
   lastRenderTime = now;
@@ -984,15 +1050,9 @@ function loop(now) {
     cat.vy *= 0.25;
   }
 
-  const isRestingAsleep =
-    (cat.clip === 'sleep' || cat.clip === 'lieDown') &&
-    cat.sleepAnchor !== null &&
-    Math.hypot(pointer.x - cat.sleepAnchor.x, pointer.y - cat.sleepAnchor.y) < WAKE_MOVE_DIST;
-
-  const canMove = !isRestingAsleep && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
+  const canMove = !isRestingAsleep() && cat.oneShot !== 'spinAndFall' && cat.oneShot !== 'purrAndTurn';
   const isPressing = !cat.dragging && PAW_CLIPS.has(cat.oneShot);
-  // A little slack before setting off again, so tiny pointer jitters don't cause stutter-steps
-  cat.following = canMove && !cat.dragging && dist > stopRadius + (cat.following ? 0 : 7 * scale);
+  cat.following = canMove && !cat.dragging && dist > followRadius();
   let speed = 0;
 
   if (cat.dragging) {
