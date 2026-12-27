@@ -5,7 +5,9 @@
 // - macOS: CoreGraphics CGEventGetLocation + CGEventSourceButtonState at a similar pace (zero Accessibility prompts!).
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
+#[cfg(not(windows))]
+use tauri::Emitter;
 
 #[derive(Clone, Serialize)]
 pub struct PointerPayload {
@@ -23,6 +25,25 @@ pub struct ClickPayload {
 #[derive(Clone, Serialize)]
 pub struct ScrollPayload {
     pub delta: i32,
+}
+
+/// Tells the page what the mouse does. On Windows as a plain message to the page, which takes far less CPU than a
+/// Tauri event: that is a script the page has to run, and its result comes all the way back.
+#[cfg(windows)]
+fn tell<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
+    use tauri::Manager;
+    let Some(overlay) = app.get_webview_window("overlay") else { return };
+    let Ok(message) = serde_json::to_string(&(event, payload)) else { return };
+    let _ = overlay.with_webview(move |webview| unsafe {
+        if let Ok(page) = webview.controller().CoreWebView2() {
+            let _ = page.PostWebMessageAsString(&windows_core::HSTRING::from(message));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn tell<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
+    let _ = app.emit_to("overlay", event, payload);
 }
 
 #[cfg(windows)]
@@ -349,9 +370,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                                         let _ = overlay.set_position(PhysicalPosition::new(cur_mon.0, cur_mon.1));
                                         let _ = overlay.set_size(PhysicalSize::new(cur_mon.2 as u32, cur_mon.3 as u32));
                                     }
-                                    let _ = app.emit_to(
-                                        "overlay",
-                                        "pet-monitor-changed",
+                                    tell(&app, "pet-monitor-changed",
                                         PointerPayload {
                                             x: (pt.x - cur_mon.0) as f64,
                                             y: (pt.y - cur_mon.1) as f64,
@@ -363,9 +382,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                         }
                     }
 
-                    let _ = app.emit_to(
-                        "overlay",
-                        "pet-pointer",
+                    tell(&app, "pet-pointer",
                         PointerPayload {
                             x: (pt.x - cur_mon.0) as f64,
                             y: (pt.y - cur_mon.1) as f64,
@@ -382,28 +399,28 @@ pub fn start_mouse_hook(app: AppHandle) {
                     had_activity = true;
                     down_x = prev_x;
                     down_y = prev_y;
-                    let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "left" });
+                    tell(&app, "pet-click", ClickPayload { button: "left" });
                 }
                 if l && !is_dragging && ((prev_x - down_x).abs() > 10 || (prev_y - down_y).abs() > 10) {
                     is_dragging = true;
-                    let _ = app.emit_to("overlay", "pet-drag", true);
+                    tell(&app, "pet-drag", true);
                 }
                 if !l && is_dragging {
                     is_dragging = false;
-                    let _ = app.emit_to("overlay", "pet-drag", false);
+                    tell(&app, "pet-drag", false);
                 }
 
                 if r && !prev_r {
                     had_activity = true;
-                    let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "right" });
+                    tell(&app, "pet-click", ClickPayload { button: "right" });
                 }
                 if m && !prev_m {
                     had_activity = true;
-                    let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "middle" });
+                    tell(&app, "pet-click", ClickPayload { button: "middle" });
                 }
                 if (l, r, m) != (prev_l, prev_r, prev_m) {
                     had_activity = true;
-                    let _ = app.emit_to("overlay", "pet-held", l || r || m);
+                    tell(&app, "pet-held", l || r || m);
                 }
                 prev_l = l;
                 prev_r = r;
@@ -412,7 +429,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                 let next_shape = pointer_shape(&mut last_cursor);
                 if next_shape != shape {
                     shape = next_shape;
-                    let _ = app.emit_to("overlay", "pet-shape", shape);
+                    tell(&app, "pet-shape", shape);
                 }
 
                 // Re-assert overlay at top of HWND_TOPMOST every ~120ms, and check every ~40ms whether
@@ -501,7 +518,7 @@ pub fn start_mouse_hook(app: AppHandle) {
             let scroll = SCROLL_ACCUM.swap(0, Ordering::Relaxed);
             if scroll != 0 {
                 had_activity = true;
-                let _ = app.emit_to("overlay", "pet-scroll", ScrollPayload { delta: scroll });
+                tell(&app, "pet-scroll", ScrollPayload { delta: scroll });
             }
 
             if had_activity {
@@ -599,9 +616,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                                             cur_mon = (mx, my, mw, mh);
                                             let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
                                             let _ = overlay.set_size(PhysicalSize::new(sz.width, sz.height));
-                                            let _ = app.emit_to(
-                                                "overlay",
-                                                "pet-monitor-changed",
+                                            tell(&app, "pet-monitor-changed",
                                                 PointerPayload { x: pt.x - cur_mon.0, y: pt.y - cur_mon.1, t },
                                             );
                                             break;
@@ -611,9 +626,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                             }
                         }
 
-                        let _ = app.emit_to(
-                            "overlay",
-                            "pet-pointer",
+                        tell(&app, "pet-pointer",
                             PointerPayload { x: pt.x - cur_mon.0, y: pt.y - cur_mon.1, t },
                         );
                     }
@@ -626,26 +639,26 @@ pub fn start_mouse_hook(app: AppHandle) {
                 if l && !prev_l {
                     down_x = prev_x;
                     down_y = prev_y;
-                    let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "left" });
+                    tell(&app, "pet-click", ClickPayload { button: "left" });
                 }
                 if l && !is_dragging && ((prev_x - down_x).abs() > 10.0 || (prev_y - down_y).abs() > 10.0) {
                     is_dragging = true;
-                    let _ = app.emit_to("overlay", "pet-drag", true);
+                    tell(&app, "pet-drag", true);
                 }
                 if !l && is_dragging {
                     is_dragging = false;
-                    let _ = app.emit_to("overlay", "pet-drag", false);
+                    tell(&app, "pet-drag", false);
                 }
 
                 if r && !prev_r {
-                    let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "right" });
+                    tell(&app, "pet-click", ClickPayload { button: "right" });
                 }
                 if m && !prev_m {
-                    let _ = app.emit_to("overlay", "pet-click", ClickPayload { button: "middle" });
+                    tell(&app, "pet-click", ClickPayload { button: "middle" });
                 }
                 if (l, r, m) != (prev_l, prev_r, prev_m) {
                     last_activity = Instant::now();
-                    let _ = app.emit_to("overlay", "pet-held", l || r || m);
+                    tell(&app, "pet-held", l || r || m);
                 }
                 prev_l = l;
                 prev_r = r;

@@ -636,7 +636,7 @@ function followRadius() {
 function frameInterval(now) {
   const pointerMoving = now - lastPointerMoveAt < 240;
   const toyMoving = cursorToy !== 'none' && (pointerMoving || isHandBusy(hand));
-  if (cursorToy !== 'none' && now - lastPointerMoveAt < 80) return 0; // your pointer: every refresh the screen has
+  if (cursorToy !== 'none' && now - lastPointerMoveAt < 80) return POINTER_FRAME; // your pointer needs all it can get
   // Nothing changes on screen while the pet is hidden and the pointer is still
   if (catHideState === 'hidden') return toyMoving ? 16 : 1000;
 
@@ -662,12 +662,21 @@ async function connectTauriEvents() {
   const subscribe = window.__TAURI__?.event?.listen;
   const emit = window.__TAURI__?.event?.emit;
   if (!subscribe) return;
-  const listen = (name, handle) =>
-    subscribe(name, (e) => {
+  const handlers = {};
+  const listen = (name, handle) => {
+    handlers[name] = (e) => {
       handle(e);
       if (name !== 'pet-pointer') repaintDue = true;
       wakeLoop();
-    });
+    };
+    return subscribe(name, handlers[name]);
+  };
+  // On Windows the mouse comes as plain messages: [event, payload]
+  window.chrome?.webview?.addEventListener('message', (e) => {
+    if (typeof e.data !== 'string') return;
+    const [name, payload] = JSON.parse(e.data);
+    handlers[name]?.({ payload });
+  });
 
   // Inform Rust immediately of all restored preferences so every tray checkmark & OS cursor syncs on startup!
   if (emit) {
@@ -922,6 +931,11 @@ window.addEventListener('pointermove', (e) => {
 });
 
 let lastRenderTime = performance.now();
+let lastPointerDraw = lastRenderTime;
+let lastLoopAt = 0;
+const POINTER_FRAME = 6; // ms, so every refresh up to 165 Hz, and every other one on faster screens
+const EVERY_OTHER = 12; // ms. On fast screens the pet keeps to about 60 frames a second, and only the pointer gets more
+const petLayer = { canvas: document.createElement('canvas'), ctx: null, x: 0, y: 0, w: 0, h: 0, wanted: false, ready: false };
 
 /**
  * Where to draw the pointer: the last report, plus the little way it has moved on since. That keeps its steps even and
@@ -935,7 +949,9 @@ function leadPointer(now) {
   return { x: pointer.x + vx * lead, y: pointer.y + vy * lead };
 }
 
-function renderCursorToy(dt, now, allowSleepDim) {
+function renderCursorToy(now, allowSleepDim) {
+  const dt = Math.min(0.08, (now - lastPointerDraw) * 0.001);
+  lastPointerDraw = now;
   if (cursorToy === 'none') return;
   const at = leadPointer(now);
   stepHand(hand, at.x, at.y, dt);
@@ -961,8 +977,13 @@ function loop(now) {
   if (!visible) return;
   try {
     const interval = frameInterval(now);
-    if (repaintDue || now - lastRenderTime >= (interval > 16 ? interval - REFRESH_SLACK : interval)) {
+    petLayer.wanted = interval === POINTER_FRAME && now - lastLoopAt < EVERY_OTHER; // the pointer moves, on a fast screen
+    lastLoopAt = now;
+    if (petLayer.wanted && petLayer.ready && !repaintDue && now - lastRenderTime < EVERY_OTHER) {
+      if (now - lastPointerDraw >= POINTER_FRAME) renderPointerFrame(now);
+    } else if (repaintDue || now - lastRenderTime >= (interval > 16 ? interval - REFRESH_SLACK : interval)) {
       repaintDue = false;
+      petLayer.ready = false;
       renderFrame(now);
     }
   } finally {
@@ -972,20 +993,58 @@ function loop(now) {
 
 /** Draws the pet and remembers the area to clear. `flip` hangs it upside down from its feet. */
 function drawPet(renderScale, flip = false) {
-  const options = { x: cat.x, y: cat.y, scale: renderScale, yaw: cat.yaw, showShadow: petShadow && !flip, showFx: true, stickerOutline };
-  if (flip) {
-    ctx.save();
-    ctx.translate(cat.x, cat.y);
-    ctx.rotate(Math.PI);
-    renderCat(ctx, cat.pose, skin, { ...options, x: 0, y: 0 });
-    ctx.restore();
-  } else {
-    renderCat(ctx, cat.pose, skin, options);
-  }
   const above = Math.ceil(125 * renderScale);
   const below = Math.ceil(46 * renderScale);
   const wide = Math.ceil(105 * renderScale);
   prevCatRect = { x: Math.floor(cat.x - wide), y: Math.floor(cat.y - (flip ? below : above)), w: wide * 2, h: above + below };
+
+  const g = petLayer.wanted ? openPetLayer(prevCatRect) : ctx;
+  const options = { x: cat.x, y: cat.y, scale: renderScale, yaw: cat.yaw, showShadow: petShadow && !flip, showFx: true, stickerOutline };
+  if (flip) {
+    g.save();
+    g.translate(cat.x, cat.y);
+    g.rotate(Math.PI);
+    renderCat(g, cat.pose, skin, { ...options, x: 0, y: 0 });
+    g.restore();
+  } else {
+    renderCat(g, cat.pose, skin, options);
+  }
+  petLayer.ready = petLayer.wanted;
+  if (petLayer.ready) stampPet();
+}
+
+/** An empty layer for the pet, lined up with the screen's pixels so that stamping it changes nothing. */
+function openPetLayer(rect) {
+  const dpr = ctx.getTransform().a;
+  const w = Math.ceil(rect.w * dpr) + 1;
+  const h = Math.ceil(rect.h * dpr) + 1;
+  if (w > petLayer.canvas.width || h > petLayer.canvas.height || !petLayer.ctx) {
+    petLayer.canvas.width = w;
+    petLayer.canvas.height = h;
+    petLayer.ctx = petLayer.canvas.getContext('2d', { alpha: true });
+  }
+  Object.assign(petLayer, { x: Math.floor(rect.x * dpr), y: Math.floor(rect.y * dpr), w, h });
+  petLayer.ctx.setTransform(1, 0, 0, 1, 0, 0);
+  petLayer.ctx.clearRect(0, 0, petLayer.canvas.width, petLayer.canvas.height);
+  petLayer.ctx.setTransform(dpr, 0, 0, dpr, -petLayer.x, -petLayer.y);
+  return petLayer.ctx;
+}
+
+function stampPet() {
+  const { x, y, w, h } = petLayer;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(petLayer.canvas, 0, 0, w, h, x, y, w, h);
+  ctx.restore();
+}
+
+/** A frame in between: the pet stays as it is and only the pointer moves on. */
+function renderPointerFrame(now) {
+  if (prevCatRect) ctx.clearRect(prevCatRect.x, prevCatRect.y, prevCatRect.w, prevCatRect.h);
+  if (prevCursorRect) ctx.clearRect(prevCursorRect.x, prevCursorRect.y, prevCursorRect.w, prevCursorRect.h);
+  prevCursorRect = null;
+  stampPet();
+  renderCursorToy(now, catHideState === 'shown');
 }
 
 /** Crouches and dashes off the screen, or peeks in and hops back onto it. */
@@ -1027,7 +1086,7 @@ function renderHiding(dt, renderScale, now) {
     catHideState = 'hidden';
     cat.hiding = createHiding();
     if (hiding.calledBack) returnToScreen();
-    renderCursorToy(dt, now, false);
+    renderCursorToy(now, false);
     return;
   }
 
@@ -1036,7 +1095,7 @@ function renderHiding(dt, renderScale, now) {
   if (runs) applyPose('run', evaluateGait(dt, renderScale, now), dt, now);
   else applyPose('idle', evaluateClip('idle', 0, now * 0.001, cat.sleepCurlDir), dt, now);
   drawPet(renderScale, flip);
-  renderCursorToy(dt, now, false); // on top, so the pointer never goes under the pet
+  renderCursorToy(now, false); // on top, so the pointer never goes under the pet
 }
 
 function renderFrame(now) {
@@ -1057,7 +1116,7 @@ function renderFrame(now) {
       prevCursorRect = null;
     }
 
-    renderCursorToy(dt, now, false);
+    renderCursorToy(now, false);
     return;
   }
 
@@ -1278,7 +1337,7 @@ function renderFrame(now) {
   drawPet(renderScale);
 
   // Always draw active Cursor (Red Laser Dot / Cat Paw) ON TOP of the cat so the pointer never goes under it!
-  renderCursorToy(dt, now, true);
+  renderCursorToy(now, true);
 }
 
 startLoop();

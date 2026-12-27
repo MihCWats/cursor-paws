@@ -449,6 +449,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-global-shortcut",
+ "windows-core",
  "windows-sys 0.59.0",
 ]
 
