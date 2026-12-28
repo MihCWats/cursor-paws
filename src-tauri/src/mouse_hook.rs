@@ -359,9 +359,11 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut last_raise = Instant::now();
         let mut last_cursor = (std::ptr::null_mut(), ("arrow", false));
         let mut shape = "arrow";
-        // A full-screen video or game that hides the pointer has the screen to itself: the pet leaves until it shows again
+        // A full-screen video or game that hides the pointer has the screen to itself: the pet leaves until that is over, or
+        // until you really use the mouse. Players show the pointer whenever you pause, skip or bump the mouse
         let mut pet_away = false;
         let mut away_since: Option<Instant> = None; // when that was about to change
+        let mut moved_since_away = 0.0_f64; // pixels the mouse has travelled since the pointer showed again. One screen width brings it back
         // Looked up once: asking for it takes a round trip through the main thread, and it never changes
         let mut overlay_hwnd: Option<HWND> = None;
 
@@ -385,6 +387,9 @@ pub fn start_mouse_hook(app: AppHandle) {
                 let mut pt = POINT { x: 0, y: 0 };
                 let t = start.elapsed().as_secs_f64() * 1000.0;
                 if GetCursorPos(&mut pt) != 0 && (pt.x != prev_x || pt.y != prev_y) {
+                    if pet_away && prev_x != i32::MIN {
+                        moved_since_away += ((pt.x - prev_x) as f64).hypot((pt.y - prev_y) as f64);
+                    }
                     prev_x = pt.x;
                     prev_y = pt.y;
                     had_activity = true;
@@ -553,11 +558,15 @@ pub fn start_mouse_hook(app: AppHandle) {
                     crate::os_cursor::set_temp_suspended(need_real_cursor);
 
                     let hidden = shape == "none" && !blank || blank && last_activity.elapsed() > Duration::from_millis(2500);
-                    let leave = hidden && is_full_screen(GetAncestor(WindowFromPoint(cur_pt), GA_ROOT), cur_mon);
-                    if leave == pet_away {
+                    if hidden {
+                        moved_since_away = 0.0;
+                    }
+                    let full_screen = (hidden || pet_away) && is_full_screen(GetAncestor(WindowFromPoint(cur_pt), GA_ROOT), cur_mon);
+                    let away = full_screen && (hidden || pet_away && moved_since_away < cur_mon.2 as f64);
+                    if away == pet_away {
                         away_since = None;
-                    } else if away_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(if leave { 400 } else { 100 }) {
-                        pet_away = leave;
+                    } else if away_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(if away { 400 } else { 200 }) {
+                        pet_away = away;
                         away_since = None;
                         tell(&app, "pet-away", pet_away);
                     }
