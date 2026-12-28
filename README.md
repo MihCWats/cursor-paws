@@ -37,7 +37,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 - **Expressive 3D Procedural Reactions**
   - Move & Chase (`Walk` / `Run`), Left / Right / Middle Click (`Left Paw`, `Right Paw`, `Bear-Hug Both Paws`), Drag (`Drag` with both front paws hooked over the pointer while the hind legs trot along), Scroll Wheel (`Somersault`: one notch rocks it, a few tip it over, fast scrolling sends it rolling), Petting (`Purr & Hearts`: stroke back and forth over it and it stomps its feet happily, faster and with more purring the longer you go on), Hard Shake / Fast Circles (`Spin & Fall` with orbiting stars & vertigo spiral eyes), and Idle (`Sit` → `Lie Down` → `Sleep` with a `64px` anti-bump wake deadzone), and Waking (a stretch and a yawn if you're gentle, a startled hop if you click or flick the pointer away).
 - **Quick Hide & Scurry (Mouse-Only, Zero App Conflicts)**
-  - **Double-bump the top screen edge** (or left-click the system tray icon) to send your pet off-screen: it crouches, wiggles and dashes away—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet back: it peeks in over the edge, looks around and hops in!
+  - **Double-bump the top screen edge** (or pick **Hide Pet** in the tray menu) to send your pet off-screen: it crouches, wiggles and dashes away—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet back: it peeks in over the edge, looks around and hops in!
   - **Leaves films alone (Windows):** when a full-screen video or game hides the mouse, your pet slips away without a sound. Pausing or skipping doesn't bring it back: it waits until you leave full screen or really use the mouse again.
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
   - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
@@ -58,9 +58,9 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 
 | Action | How |
 | --- | --- |
-| **Hide / Summon Pet** | Double-bump the **top screen edge** (configurable: Top / Left / Right / Off) or **Left-click** tray icon |
+| **Hide / Summon Pet** | Double-bump the **top screen edge** (configurable: Top / Left / Right / Off) or **Hide Pet** in the tray menu |
 | **Pause / Resume All** | `Ctrl+Alt+C` (Windows) / `Ctrl+Option+Cmd+C` (macOS) or Tray menu |
-| **Options & Characters** | **Right-click** the system tray / menu bar cat icon |
+| **Options & Characters** | **Click** the system tray / menu bar cat icon (either button) |
 | **Scroll Somersault** | Scroll the mouse wheel; the faster you scroll, the faster it rolls (scroll the other way to roll backward) |
 | **Petting** | Stroke gently back and forth over your pet, about four times; keep going and it purrs more, stop and it asks for more |
 | **Spin & Fall** | Fast shake/circles (2× in 5s, 20s cooldown) |

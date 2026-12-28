@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::TrayIconBuilder,
     AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize, RunEvent,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -392,10 +392,10 @@ fn tray_tip() -> String {
     let hidden = CAT_HIDDEN.load(Ordering::Relaxed);
     let edge = HIDE_EDGE.lock().map(|e| e.clone()).unwrap_or_default();
     match (hidden, edge.as_str()) {
-        (true, "off") => "Cursor Paws (Hidden — click to summon)".into(),
-        (true, _) => "Cursor Paws (Hidden — click or double-bump edge to summon)".into(),
-        (false, "off") => "Cursor Paws (Click to hide)".into(),
-        (false, edge) => format!("Cursor Paws (Click or double-bump {} edge to hide)", if edge.is_empty() { "top" } else { edge }),
+        (true, "off") => "Cursor Paws (Hidden — call it back from the menu)".into(),
+        (true, _) => "Cursor Paws (Hidden — double-bump edge or use the menu to summon)".into(),
+        (false, "off") => "Cursor Paws".into(),
+        (false, edge) => format!("Cursor Paws (Double-bump {} edge to hide)", if edge.is_empty() { "top" } else { edge }),
     }
 }
 
@@ -612,6 +612,7 @@ fn main() {
                 .icon(build_tray_icon_image(false))
                 .tooltip(tray_tip())
                 .menu(&menu)
+                .show_menu_on_left_click(true) // either click opens the menu, and neither hides the pet
                 .on_menu_event(move |app, event| {
                     let id = event.id.as_ref();
                     if id == "hide_cat" {
@@ -667,16 +668,6 @@ fn main() {
                             checks_menu.set_speed(speed_f);
                             let _ = app.emit("tray-set-speed", speed_f);
                         }
-                    }
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let _ = tray.app_handle().emit_to("overlay", "tray-toggle-hide-cat", true);
                     }
                 })
                 .build(app)?;
