@@ -422,8 +422,9 @@ fn main() {
             mouse_hook::start_mouse_hook(handle.clone());
 
             // Build System Tray / macOS Menu Bar menu with standardized native checkmarks for all active options!
-            let item_hide = CheckMenuItem::with_id(app, "hide_cat", "Hide Cat  (Double-Bump Edge)", true, false, None::<&str>)?;
-            let item_toggle = CheckMenuItem::with_id(app, "toggle", "Pause All  (Ctrl+Alt+C)", true, false, None::<&str>)?;
+            let item_hide = CheckMenuItem::with_id(app, "hide_cat", "Hide Pet  (Double-Bump Edge)", true, false, None::<&str>)?;
+            let pause_label = if cfg!(target_os = "macos") { "Pause All  (Ctrl+Option+Cmd+C)" } else { "Pause All  (Ctrl+Alt+C)" };
+            let item_toggle = CheckMenuItem::with_id(app, "toggle", pause_label, true, false, None::<&str>)?;
             let item_sound = CheckMenuItem::with_id(app, "sound", "Sound Effects", true, false, None::<&str>)?;
             let item_outline = CheckMenuItem::with_id(app, "outline", "White Outline", true, false, None::<&str>)?;
             let item_shadow = CheckMenuItem::with_id(app, "shadow", "Pet Shadow", true, false, None::<&str>)?;
@@ -543,7 +544,7 @@ fn main() {
                 }
             });
 
-            // Sync tray icon, tooltip & Hide Cat checkmark whenever the cat scurries off-screen or back in
+            // Sync tray icon, tooltip & Hide Pet checkmark whenever the cat scurries off-screen or back in
             let tray_state_handle = handle.clone();
             let checks_hidden = checks.clone();
             app.listen("overlay-cat-hidden", move |event| {
@@ -567,22 +568,22 @@ fn main() {
                 }
             });
 
+            // What you set once and then leave alone
+            let more_submenu =
+                Submenu::with_items(app, "More", true, &[&item_outline, &item_shadow, &edge_submenu, &item_captures])?;
             let menu = Menu::with_items(
                 app,
                 &[
-                    &item_hide,
-                    &edge_submenu,
-                    &item_toggle,
-                    &item_sound,
-                    &toy_submenu,
-                    &item_outline,
-                    &item_shadow,
-                    &item_captures,
-                    &PredefinedMenuItem::separator(app)?,
                     &char_submenu,
                     &size_submenu,
                     &speed_submenu,
+                    &toy_submenu,
                     &PredefinedMenuItem::separator(app)?,
+                    &item_hide,
+                    &item_toggle,
+                    &item_sound,
+                    &PredefinedMenuItem::separator(app)?,
+                    &more_submenu,
                     &item_autostart,
                     &item_quit,
                 ],
