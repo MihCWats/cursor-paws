@@ -10,7 +10,8 @@ Cursor Paws intentionally has **zero frontend build tools or npm dependencies**�
 ├── overlay.html            # Frameless click-through desktop overlay entry point
 ├── src/
 │   ├── overlay.js          # Desktop overlay state machine, dirty-rect renderer & edge double-bump logic
-│   ├── audio/synth.js      # Zero-asset procedural Web Audio API sound effects
+│   ├── audio/synth.js      # Plays the sounds, and lets the audio engine sleep in between
+│   ├── audio/voices.js     # Makes every sound from scratch: meows, purring, paws & snoring
 │   └── engine/
 │       ├── math3d.js       # 3D Euler rotations, isometric projection, easing
 │       ├── skeleton.js     # Multi-species 3D articulated rig & pose blending

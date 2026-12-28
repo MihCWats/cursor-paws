@@ -25,6 +25,7 @@ const COZY_REST_YAW_R = Math.PI * 0.28;
 const COZY_REST_YAW_L = Math.PI * 0.72;
 const REFRESH_SLACK = 5; // resting frames may come this much early, so each takes one screen refresh instead of two or three
 const WAKE_MOVE_DIST = 64;
+const DOZE_AT = 8.3; // seconds without the mouse until it is heard dozing off: its eyes close, and it sleeps at 9.3
 const PETTING_REACH = 105; // it stays for petting this close to the pointer (at size 1)
 const PETTING_PACE = 1100; // faster than this (px/s) isn't stroking any more
 
@@ -179,6 +180,7 @@ function updateDrag(dt, renderScale, now) {
       pathY: Math.sin(cat.yaw) * memory * 0.75,
       spin: 0,
       chasing: false,
+      holding: false, // got hold of it at least once
       rumpX: 0, // smoothed velocity of the hindquarters, for foot placement
       rumpY: 0,
       opts: null,
@@ -208,6 +210,10 @@ function updateDrag(dt, renderScale, now) {
   g.x += g.vx * dt + offX * fix;
   g.y += g.vy * dt + offY * fix;
   g.chasing = off > (g.chasing ? 20 : 44) * scale; // too far to hold on: run to catch up first
+  if (!g.chasing && !g.holding) {
+    g.holding = true;
+    synth.playGrab();
+  }
   // When the pointer stops dead, stop with it rather than coasting past
   const past = !g.chasing && pull > 1 ? ((g.x - px) * g.vx + (g.y - py) * g.vy) / pull - 5 * scale : 0;
   if (past > 0) {
@@ -307,7 +313,6 @@ const shakeHistory = [];
 let lastFallTrigger = -Infinity;
 let fallPrimeAt = -Infinity;
 let strokes = createStrokes();
-let lastPurrSound = -Infinity;
 let lastRollSound = 0;
 
 function persistCurrentPrefs() {
@@ -360,6 +365,7 @@ function isOnScreen() {
 }
 
 function leaveScreen() {
+  synth.hush();
   const pose = cat.pose;
   const asleep = cat.nap > 0.55;
   if (!duck(cat.hiding, { x: cat.x, y: cat.y, yaw: cat.yaw, flip: cat.hiding.edge === 'top' }, pose)) {
@@ -384,6 +390,7 @@ function leaveScreen() {
   cat.base = pose;
   cat.posedClip = null;
   cat.dragging = false;
+  cat.grip = null;
   cat.idleSeconds = 0;
   notifyTrayCatHidden(true);
 }
@@ -411,7 +418,7 @@ function returnToScreen() {
   cat.oneShot = null;
   cat.idleSeconds = 0;
   flashHand(hand);
-  if (!byItself) synth.playVoice(skin.voice, 1.06);
+  if (!byItself) synth.playHello(skin.voice, skin.id);
   notifyTrayCatHidden(false);
 }
 
@@ -547,7 +554,7 @@ function recordShake(x, y, now) {
         shakeHistory.length = 0;
         cat.primeTell = null;
         triggerOneShot('spinAndFall');
-        synth.playDizzy();
+        synth.playDizzy(skin.voice, skin.id, 1.6);
       } else if (sincePrime > 5000) {
         // Burst #1 -> arm 5s window + subtle dizzy eye-flash micro-tell!
         fallPrimeAt = now;
@@ -619,6 +626,7 @@ const suddenness = () => smoothstep(700, 2300, report.pace);
 
 /** Wakes the pet as gently or as suddenly as you called it. */
 function wakeUp() {
+  synth.stopDoze();
   const asleep = cat.nap > 0.55;
   const sudden = PAW_CLIPS.has(cat.oneShot) ? 0.45 : cat.dragging ? 0.3 : suddenness();
   if (!asleep || cat.roll.active || (cat.oneShot && !PAW_CLIPS.has(cat.oneShot))) startWake(cat.wake, cat.pose, 'uncurl');
@@ -783,13 +791,13 @@ async function connectTauriEvents() {
     const btn = e.payload?.button || 'left';
     if (btn === 'left') {
       triggerOneShot('leftPaw');
-      synth.playSwat(false);
+      synth.playTap();
     } else if (btn === 'right') {
       triggerOneShot('rightPaw');
-      synth.playSwat(false);
+      synth.playTap();
     } else {
       triggerOneShot('bothPaws');
-      synth.playSwat(true);
+      synth.playTap(true);
     }
   });
 
@@ -833,7 +841,7 @@ async function connectTauriEvents() {
     cat.sleepAnchor = null;
     const now = performance.now();
     if (now - lastRollSound > 180) {
-      synth.playRollTick(Math.abs(cat.roll.spin) / 20);
+      synth.playTumble(Math.abs(cat.roll.spin) / 20);
       lastRollSound = now;
     }
   });
@@ -896,7 +904,7 @@ async function connectTauriEvents() {
       return;
     }
     triggerOneShot('meow');
-    synth.playVoice(skin.voice);
+    synth.playGreeting(skin.voice, skin.id);
   });
 
   await listen('tray-toggle-sound', (e) => {
@@ -923,6 +931,8 @@ async function connectTauriEvents() {
     visible = Boolean(e.payload);
     if (!visible) {
       stopLoop();
+      synth.hush();
+      cat.grip = null;
       ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
       prevCatRect = null;
       prevCursorRect = null;
@@ -1086,7 +1096,7 @@ function renderHiding(dt, renderScale, now) {
     cat.yaw = lerpAngle(cat.yaw, Math.atan2(dy, dx), 1 - Math.exp(-16 * dt));
     cat.sleepCurlDir = Math.cos(cat.yaw) >= 0 ? 1 : -1;
     gone = dist < 26 + sprint * dt || scurryElapsed > 3;
-    if (dashing && !hiding.heard && !byItself) synth.playRollTick(1);
+    if (dashing && !hiding.heard && !byItself) synth.playDash();
     hiding.heard = dashing;
   } else {
     const place = hidingPlace(hiding, window.innerWidth, window.innerHeight, renderScale);
@@ -1095,7 +1105,10 @@ function renderHiding(dt, renderScale, now) {
     cat.yaw = place.yaw;
     flip = place.flip;
     gone = hasDucked(hiding);
-    if (hiding.landed) catHideState = 'shown';
+    if (hiding.landed) {
+      catHideState = 'shown';
+      if (!byItself) synth.playLanding();
+    }
   }
   if (gone) {
     catHideState = 'hidden';
@@ -1162,6 +1175,7 @@ function renderFrame(now) {
   const stopRadius = 42 * scale;
   if (!cat.dragging && cat.grip) {
     // Let go gently instead of sliding on past the pointer
+    if (cat.grip.holding) synth.playLetGo();
     cat.grip = null;
     cat.vx *= 0.25;
     cat.vy *= 0.25;
@@ -1186,11 +1200,9 @@ function renderFrame(now) {
     const headY = cat.y - (27 * COS_P - Math.sin(cat.yaw) * 12 * SIN_P) * renderScale;
     stepPetting(cat.petting, dt, { x: (pointer.x - headX) / renderScale, y: (headY - pointer.y) / renderScale }, petting);
     cat.idleSeconds = 0;
-    if (purring(cat.petting) > 0.12 && now - lastPurrSound > 800) {
-      synth.playPurr(purring(cat.petting));
-      lastPurrSound = now;
-    }
   }
+
+  synth.purr(cat.petting.active ? purring(cat.petting) : 0, skin.voice);
 
   const canMove = !isRestingAsleep() && !gettingUp && cat.oneShot !== 'spinAndFall';
   const isPressing = !cat.dragging && PAW_CLIPS.has(cat.oneShot);
@@ -1318,9 +1330,11 @@ function renderFrame(now) {
       targetClip = 'lieDown';
       targetU = clamp((cat.idleSeconds - 7.2) / 2.1, 0, 1);
       cat.nap = Math.max(0.01, targetU * 0.99);
+      if (cat.idleSeconds >= DOZE_AT && cat.idleSeconds - dt < DOZE_AT) synth.playDoze(skin.voice, 9.3 - DOZE_AT);
     } else {
       if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
       targetClip = 'sleep';
+      if (cat.nap < 1) cat.clipTime = 0; // the first breath goes on from lying down, and with its sound
       cat.nap = Math.max(1, cat.nap) + dt;
       cat.clipTime += dt;
       targetU = (cat.clipTime / getClip('sleep').duration) % 1;
