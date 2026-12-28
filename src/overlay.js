@@ -321,20 +321,28 @@ let fallPrimeAt = -Infinity;
 let strokes = createStrokes();
 let lastRollSound = 0;
 
+const currentPrefs = () => ({
+  skinId: skin.id,
+  scale,
+  sound: synth.enabled,
+  volume: synth.volume,
+  outline: stickerOutline,
+  shadow: petShadow,
+  captures: inCaptures,
+  cursorToy,
+  hideEdge,
+  fades,
+  followSpeed,
+});
+
+/** Tells the app, which shows them in the menu and keeps them for the pet without a web view. */
+function tellPrefs(event) {
+  window.__TAURI__?.event?.emit(event, currentPrefs()).catch(() => {});
+}
+
 function persistCurrentPrefs() {
-  savePrefs({
-    skinId: skin.id,
-    scale,
-    sound: synth.enabled,
-    volume: synth.volume,
-    outline: stickerOutline,
-    shadow: petShadow,
-    captures: inCaptures,
-    cursorToy,
-    hideEdge,
-    fades,
-    followSpeed,
-  });
+  savePrefs(currentPrefs());
+  tellPrefs('overlay-save-prefs');
 }
 
 function notifyTrayCatHidden(isHidden) {
@@ -695,7 +703,6 @@ function frameInterval(now) {
 
 async function connectTauriEvents() {
   const subscribe = window.__TAURI__?.event?.listen;
-  const emit = window.__TAURI__?.event?.emit;
   if (!subscribe) return;
   const handlers = {};
   const listen = (name, handle) => {
@@ -714,20 +721,7 @@ async function connectTauriEvents() {
   });
 
   // Inform Rust immediately of all restored preferences so every tray checkmark & OS cursor syncs on startup!
-  if (emit) {
-    emit('overlay-init-prefs', {
-      skinId: skin.id,
-      scale,
-      followSpeed,
-      cursorToy,
-      hideEdge,
-      fades,
-      sound: synth.enabled,
-      outline: stickerOutline,
-      shadow: petShadow,
-      captures: inCaptures,
-    }).catch(() => {});
-  }
+  tellPrefs('overlay-init-prefs');
 
   await listen('pet-monitor-changed', (e) => {
     const { x, y } = e.payload;

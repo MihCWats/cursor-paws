@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "overlay",
+        "create": false,
         "title": "Cursor Paws Overlay",
         "url": "overlay.html",
         "transparent": true,

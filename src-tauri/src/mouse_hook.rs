@@ -66,11 +66,14 @@ pub struct ScrollPayload {
 #[cfg(windows)]
 fn tell<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
     use tauri::Manager;
+    if !crate::modes::is_compatible() {
+        return crate::pet::stage::tell(event, payload);
+    }
     let Some(overlay) = app.get_webview_window("overlay") else { return };
     let Ok(message) = serde_json::to_string(&(event, payload)) else { return };
     let _ = overlay.with_webview(move |webview| unsafe {
         if let Ok(page) = webview.controller().CoreWebView2() {
-            let _ = page.PostWebMessageAsString(&windows_core::HSTRING::from(message));
+            let _ = page.PostWebMessageAsString(&windows::core::HSTRING::from(message));
         }
     });
 }
@@ -112,7 +115,7 @@ pub fn start_mouse_hook(app: AppHandle) {
         SetWindowPos, SetWindowsHookExW, TranslateMessage, WindowFromPoint, CURSORINFO, CURSOR_SHOWING,
         GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
         HCURSOR, HHOOK, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEWHEEL, WS_CAPTION, WS_EX_LAYERED,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WS_CAPTION, WS_EX_LAYERED,
         WS_EX_TRANSPARENT,
     };
 
@@ -363,6 +366,8 @@ pub fn start_mouse_hook(app: AppHandle) {
             if wparam as u32 == WM_MOUSEWHEEL {
                 let delta = ((info.mouseData >> 16) as i16) as i32;
                 SCROLL_ACCUM.fetch_add(delta, Ordering::Relaxed);
+            } else if wparam as u32 == WM_MOUSEMOVE && !crate::modes::is_compatible() {
+                crate::pet::stage::moved(info.pt.x, info.pt.y);
             }
         }
         if NAPPING.swap(false, Ordering::Relaxed) {
@@ -411,8 +416,6 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut moved_since_away = 0.0_f64; // pixels the mouse has travelled since the pointer showed again. One screen width brings it back
         let mut typing = TypingWatch::new();
         let mut seen_input = unsafe { last_input() };
-        // Looked up once: asking for it takes a round trip through the main thread, and it never changes
-        let mut overlay_hwnd: Option<HWND> = None;
 
         // Track active monitor bounds so the single lightweight overlay follows you across ALL monitors!
         let mut cur_mon = (0_i32, 0_i32, 1920_i32, 1080_i32);
@@ -532,24 +535,21 @@ pub fn start_mouse_hook(app: AppHandle) {
                 // Task Manager, tray flyout, etc.) is sitting on top of our overlay under the cursor!
                 // Half as often while the mouse rests.
                 let resting = if last_activity.elapsed() > Duration::from_millis(1500) { 2 } else { 1 };
-                if overlay_hwnd.is_none() {
-                    overlay_hwnd = app
-                        .get_webview_window("overlay")
-                        .and_then(|ov| ov.hwnd().ok())
-                        .map(|h| h.0 as HWND);
-                }
+                let windows = crate::modes::windows();
 
                 if last_raise.elapsed() >= Duration::from_millis(118 * resting) {
                     last_raise = Instant::now();
-                    if let Some(ov_hwnd) = overlay_hwnd {
+                    if let Some((pet, pointer)) = windows {
+                        // Without the page the pointer has a window of its own, which goes up with the pet's and stays above
+                        let alone = if pet == pointer { SWP_NOOWNERZORDER } else { 0 };
                         SetWindowPos(
-                            ov_hwnd,
+                            pet,
                             HWND_TOPMOST,
                             0,
                             0,
                             0,
                             0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | alone,
                         );
                     }
                 }
@@ -558,10 +558,10 @@ pub fn start_mouse_hook(app: AppHandle) {
                     last_check = Instant::now();
                     let self_pid = std::process::id();
                     let cur_pt = POINT { x: prev_x, y: prev_y };
-                    let mut need_real_cursor = !is_our_desktop_shown();
-                    if let Some(ov_hwnd) = overlay_hwnd {
+                    let mut need_real_cursor = !is_our_desktop_shown() || windows.is_none();
+                    if let Some((_, pointer)) = windows {
                         need_real_cursor = need_real_cursor
-                            || (prev_x != i32::MIN && is_cursor_occluded_by_higher_window(ov_hwnd, cur_pt, self_pid));
+                            || (prev_x != i32::MIN && is_cursor_occluded_by_higher_window(pointer, cur_pt, self_pid));
                     }
 
                     // Also check foreground window & window directly under cursor for Windows 10/11

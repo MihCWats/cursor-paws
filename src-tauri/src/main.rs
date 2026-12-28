@@ -3,14 +3,19 @@
 mod autostart;
 #[cfg(windows)]
 mod cursor_guard;
+#[cfg(windows)]
+mod modes;
 mod mouse_hook;
 mod os_cursor;
+#[cfg(windows)]
+mod pet;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
+    webview::WebviewWindowBuilder,
     AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize, RunEvent,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -34,6 +39,15 @@ const HIDE_EDGES: &[(&str, &str)] = &[
 /// When the pet can fade. Both choose from `FADES`, and are off at first.
 const FADE_TIMES: &[(&str, &str)] = &[("typing", "While Typing"), ("asleep", "While Asleep")];
 const FADES: &[(&str, &str)] = &[("off", "Off"), ("see", "See-Through"), ("hidden", "Hidden")];
+
+/// Tells the pet what you chose in the menu.
+fn tell_pet<T: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
+    #[cfg(windows)]
+    if !modes::is_compatible() {
+        return pet::stage::tell(event, payload);
+    }
+    let _ = app.emit_to("overlay", event, payload);
+}
 
 fn sync_os_cursor_visibility() {
     let should_hide = PET_VISIBLE.load(Ordering::Relaxed) && HIDE_OS_CURSOR_WANTED.load(Ordering::Relaxed);
@@ -84,6 +98,8 @@ struct TrayChecks {
     outline: CheckMenuItem<tauri::Wry>,
     shadow: CheckMenuItem<tauri::Wry>,
     captures: CheckMenuItem<tauri::Wry>,
+    #[cfg(windows)]
+    compatible: CheckMenuItem<tauri::Wry>,
     autostart: CheckMenuItem<tauri::Wry>,
     edges: Vec<(String, CheckMenuItem<tauri::Wry>)>,
     fades: Vec<(&'static str, &'static str, CheckMenuItem<tauri::Wry>)>,
@@ -108,6 +124,10 @@ impl TrayChecks {
     }
     fn set_captures(&self, enabled: bool) {
         let _ = self.captures.set_checked(enabled);
+    }
+    #[cfg(windows)]
+    fn set_compatible(&self, enabled: bool) {
+        let _ = self.compatible.set_checked(enabled);
     }
     fn set_outline(&self, enabled: bool) {
         let _ = self.outline.set_checked(enabled);
@@ -188,7 +208,23 @@ fn toggle_pet(app: &AppHandle, checks: &TrayChecks) {
     PET_VISIBLE.store(next, Ordering::Relaxed);
     checks.set_paused(!next);
     sync_os_cursor_visibility();
-    let _ = app.emit_to("overlay", "pet-toggle", next);
+    tell_pet(app, "pet-toggle", next);
+}
+
+/// Opens the see-through window with the page that shows the pet. `prefs` replaces the settings the page has saved.
+fn open_page(app: &AppHandle, prefs: Option<String>, show: bool) -> tauri::Result<()> {
+    let Some(config) = app.config().app.windows.first() else { return Ok(()) };
+    let mut page = WebviewWindowBuilder::from_config(app, config)?.visible(show);
+    if let Some(prefs) = prefs.and_then(|text| serde_json::to_string(&text).ok()) {
+        // Only for the first load, or it would forget what you changed since
+        page = page.initialization_script(format!(
+            "if (!sessionStorage.getItem('opened')) {{ sessionStorage.setItem('opened', '1'); localStorage.setItem('cursor-paws-prefs-v1', {prefs}); }}"
+        ));
+    }
+    page.build()?;
+    configure_overlay_window(app);
+    show_in_captures(app, SHOW_IN_CAPTURES.load(Ordering::Relaxed));
+    Ok(())
 }
 
 fn configure_overlay_window(app: &AppHandle) {
@@ -219,6 +255,7 @@ fn configure_overlay_window(app: &AppHandle) {
             };
 
             let hwnd = raw_hwnd.0 as HWND;
+            modes::set_page_window(hwnd);
             unsafe {
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let new_style = (ex_style & !(WS_EX_APPWINDOW as isize))
@@ -427,6 +464,48 @@ fn update_tray_hidden_visual(app: &AppHandle, hidden: bool) {
     }
 }
 
+/// Shows your saved choices in the menu.
+fn apply_prefs(app: &AppHandle, checks: &TrayChecks, val: &serde_json::Value) {
+    if let Some(toy) = val.get("cursorToy").and_then(|v| v.as_str()) {
+        HIDE_OS_CURSOR_WANTED.store(toy != "none", Ordering::Relaxed);
+        sync_os_cursor_visibility();
+        checks.set_toy(toy);
+    }
+    if let Some(snd) = val.get("sound").and_then(|v| v.as_bool()) {
+        SOUND_ENABLED.store(snd, Ordering::Relaxed);
+        checks.set_sound(snd);
+    }
+    if let Some(sh) = val.get("shadow").and_then(|v| v.as_bool()) {
+        PET_SHADOW.store(sh, Ordering::Relaxed);
+        checks.set_shadow(sh);
+    }
+    if let Some(show) = val.get("captures").and_then(|v| v.as_bool()) {
+        show_in_captures(app, show);
+        checks.set_captures(show);
+    }
+    if let Some(out) = val.get("outline").and_then(|v| v.as_bool()) {
+        STICKER_OUTLINE.store(out, Ordering::Relaxed);
+        checks.set_outline(out);
+    }
+    if let Some(edge) = val.get("hideEdge").and_then(|v| v.as_str()) {
+        set_hide_edge(app, checks, edge);
+    }
+    for (time, _) in FADE_TIMES {
+        if let Some(how) = val.get("fades").and_then(|v| v.get(time)).and_then(|v| v.as_str()) {
+            checks.set_fade(time, how);
+        }
+    }
+    if let Some(skin_id) = val.get("skinId").and_then(|v| v.as_str()) {
+        checks.set_skin(skin_id);
+    }
+    if let Some(sc) = val.get("scale").and_then(|v| v.as_f64()) {
+        checks.set_scale(sc);
+    }
+    if let Some(sp) = val.get("followSpeed").and_then(|v| v.as_f64()) {
+        checks.set_speed(sp);
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     if cursor_guard::run_if_requested() {
@@ -445,8 +524,10 @@ fn main() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            configure_overlay_window(&handle);
-            show_in_captures(&handle, false); // until the saved choice arrives
+            #[cfg(windows)]
+            let prefs = modes::start(&handle)?;
+            #[cfg(not(windows))]
+            open_page(&handle, None, true)?;
             mouse_hook::start_mouse_hook(handle.clone());
 
             // Build System Tray / macOS Menu Bar menu with standardized native checkmarks for all active options!
@@ -464,6 +545,9 @@ fn main() {
                 false,
                 None::<&str>,
             )?;
+            #[cfg(windows)]
+            let item_compatible =
+                CheckMenuItem::with_id(app, "compatible", "Compatibility Mode", true, modes::is_compatible(), None::<&str>)?;
             let item_autostart = CheckMenuItem::with_id(
                 app,
                 "autostart",
@@ -538,6 +622,8 @@ fn main() {
                 outline: item_outline.clone(),
                 shadow: item_shadow.clone(),
                 captures: item_captures.clone(),
+                #[cfg(windows)]
+                compatible: item_compatible.clone(),
                 autostart: item_autostart.clone(),
                 edges: edge_items,
                 fades: fade_items,
@@ -548,50 +634,27 @@ fn main() {
             };
 
             // Sync ALL restored preferences from overlay immediately on launch so every tray checkmark is accurate!
-            let checks_init = checks.clone();
-            let prefs_handle = handle.clone();
+            let (prefs_handle, checks_init) = (handle.clone(), checks.clone());
             app.listen("overlay-init-prefs", move |event| {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(event.payload()) {
-                    if let Some(toy) = val.get("cursorToy").and_then(|v| v.as_str()) {
-                        HIDE_OS_CURSOR_WANTED.store(toy != "none", Ordering::Relaxed);
-                        sync_os_cursor_visibility();
-                        checks_init.set_toy(toy);
-                    }
-                    if let Some(snd) = val.get("sound").and_then(|v| v.as_bool()) {
-                        SOUND_ENABLED.store(snd, Ordering::Relaxed);
-                        checks_init.set_sound(snd);
-                    }
-                    if let Some(sh) = val.get("shadow").and_then(|v| v.as_bool()) {
-                        PET_SHADOW.store(sh, Ordering::Relaxed);
-                        checks_init.set_shadow(sh);
-                    }
-                    if let Some(show) = val.get("captures").and_then(|v| v.as_bool()) {
-                        show_in_captures(&prefs_handle, show);
-                        checks_init.set_captures(show);
-                    }
-                    if let Some(out) = val.get("outline").and_then(|v| v.as_bool()) {
-                        STICKER_OUTLINE.store(out, Ordering::Relaxed);
-                        checks_init.set_outline(out);
-                    }
-                    if let Some(edge) = val.get("hideEdge").and_then(|v| v.as_str()) {
-                        set_hide_edge(&prefs_handle, &checks_init, edge);
-                    }
-                    for (time, _) in FADE_TIMES {
-                        if let Some(how) = val.get("fades").and_then(|v| v.get(time)).and_then(|v| v.as_str()) {
-                            checks_init.set_fade(time, how);
-                        }
-                    }
-                    if let Some(skin_id) = val.get("skinId").and_then(|v| v.as_str()) {
-                        checks_init.set_skin(skin_id);
-                    }
-                    if let Some(sc) = val.get("scale").and_then(|v| v.as_f64()) {
-                        checks_init.set_scale(sc);
-                    }
-                    if let Some(sp) = val.get("followSpeed").and_then(|v| v.as_f64()) {
-                        checks_init.set_speed(sp);
+                if let Ok(val) = serde_json::from_str(event.payload()) {
+                    apply_prefs(&prefs_handle, &checks_init, &val);
+                }
+                #[cfg(windows)]
+                {
+                    modes::page_is_ready(&prefs_handle, event.payload());
+                    if !PET_VISIBLE.load(Ordering::Relaxed) {
+                        tell_pet(&prefs_handle, "pet-toggle", false); // paused while it switched modes
                     }
                 }
             });
+            #[cfg(windows)]
+            {
+                if let Some(prefs) = prefs {
+                    apply_prefs(&handle, &checks, &serde_json::to_value(prefs)?);
+                }
+                let prefs_handle = handle.clone();
+                app.listen("overlay-save-prefs", move |event| modes::save_page_prefs(&prefs_handle, event.payload()));
+            }
 
             // Sync tray icon, tooltip & Hide Pet checkmark whenever the cat scurries off-screen or back in
             let tray_state_handle = handle.clone();
@@ -619,6 +682,8 @@ fn main() {
 
             // What you set once and then leave alone
             let more_submenu = Submenu::with_items(app, "More", true, &[&item_outline, &item_shadow, &item_captures])?;
+            #[cfg(windows)]
+            more_submenu.append(&item_compatible)?;
             let menu = Menu::with_items(
                 app,
                 &[
@@ -649,40 +714,52 @@ fn main() {
                     let id = event.id.as_ref();
                     if id == "hide_cat" {
                         // Overlay responds with overlay-cat-hidden to keep icon + checkmark synced
-                        let _ = app.emit_to("overlay", "tray-toggle-hide-cat", true);
+                        tell_pet(app, "tray-toggle-hide-cat", true);
                     } else if let Some(edge_id) = id.strip_prefix("edge:") {
                         set_hide_edge(app, &checks_menu, edge_id);
-                        let _ = app.emit_to("overlay", "tray-set-hide-edge", edge_id);
+                        tell_pet(app, "tray-set-hide-edge", edge_id);
                     } else if let Some((time, how)) = id.strip_prefix("fade:").and_then(|fade| fade.split_once(':')) {
                         checks_menu.set_fade(time, how);
-                        let _ = app.emit_to("overlay", "tray-set-fade", (time, how));
+                        tell_pet(app, "tray-set-fade", (time, how));
                     } else if id == "toggle" {
                         toggle_pet(app, &checks_menu);
                     } else if id == "sound" {
                         let next = !SOUND_ENABLED.load(Ordering::Relaxed);
                         SOUND_ENABLED.store(next, Ordering::Relaxed);
                         checks_menu.set_sound(next);
-                        let _ = app.emit("tray-toggle-sound", next);
+                        tell_pet(app, "tray-toggle-sound", next);
                     } else if let Some(toy_id) = id.strip_prefix("toy:") {
                         HIDE_OS_CURSOR_WANTED.store(toy_id != "none", Ordering::Relaxed);
                         sync_os_cursor_visibility();
                         checks_menu.set_toy(toy_id);
-                        let _ = app.emit("tray-set-cursor-toy", toy_id);
+                        tell_pet(app, "tray-set-cursor-toy", toy_id);
                     } else if id == "shadow" {
             let next = !PET_SHADOW.load(Ordering::Relaxed);
             PET_SHADOW.store(next, Ordering::Relaxed);
             checks_menu.set_shadow(next);
-            let _ = app.emit("tray-toggle-shadow", next);
+            tell_pet(app, "tray-toggle-shadow", next);
         } else if id == "captures" {
                         let next = !SHOW_IN_CAPTURES.load(Ordering::Relaxed);
                         show_in_captures(app, next);
                         checks_menu.set_captures(next);
-                        let _ = app.emit("tray-toggle-captures", next);
+                        tell_pet(app, "tray-toggle-captures", next);
                     } else if id == "outline" {
                         let next = !STICKER_OUTLINE.load(Ordering::Relaxed);
                         STICKER_OUTLINE.store(next, Ordering::Relaxed);
                         checks_menu.set_outline(next);
-                        let _ = app.emit("tray-toggle-outline", next);
+                        tell_pet(app, "tray-toggle-outline", next);
+                    } else if id == "compatible" {
+                        #[cfg(windows)]
+                        {
+                            let next = !modes::is_compatible();
+                            let possible = !next || modes::has_web_view();
+                            checks_menu.set_compatible(next && possible);
+                            if possible {
+                                modes::switch(app, next);
+                            } else {
+                                modes::explain("Compatibility Mode needs Microsoft Edge WebView2, which isn't on this PC.");
+                            }
+                        }
                     } else if id == "autostart" {
                         let next = !autostart::is_enabled();
                         let _ = autostart::set_enabled(next);
@@ -692,16 +769,16 @@ fn main() {
                         app.exit(0);
                     } else if let Some(skin_id) = id.strip_prefix("skin:") {
                         checks_menu.set_skin(skin_id);
-                        let _ = app.emit("tray-select-skin", skin_id);
+                        tell_pet(app, "tray-select-skin", skin_id);
                     } else if let Some(sz) = id.strip_prefix("size:") {
                         if let Ok(scale_f) = sz.parse::<f64>() {
                             checks_menu.set_scale(scale_f);
-                            let _ = app.emit("tray-set-scale", scale_f);
+                            tell_pet(app, "tray-set-scale", scale_f);
                         }
                     } else if let Some(sp) = id.strip_prefix("speed:") {
                         if let Ok(speed_f) = sp.parse::<f64>() {
                             checks_menu.set_speed(speed_f);
-                            let _ = app.emit("tray-set-speed", speed_f);
+                            tell_pet(app, "tray-set-speed", speed_f);
                         }
                     }
                 })
@@ -712,9 +789,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building Cursor Paws desktop app");
 
-    app.run(|_app_handle, event| {
-        if let RunEvent::Exit = event {
-            os_cursor::restore_os_cursor();
-        }
+    app.run(|_app_handle, event| match event {
+        RunEvent::Exit => os_cursor::restore_os_cursor(),
+        // The page closes when you leave Compatibility Mode, and the pet's own windows are none that Tauri knows of
+        #[cfg(windows)]
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        _ => {}
     });
 }

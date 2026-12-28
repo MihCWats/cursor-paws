@@ -4,7 +4,7 @@
 [![Platform: Windows & macOS](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-2b2b30.svg)](#download--install)
 [![Build](https://github.com/MihCWats/cursor-paws/actions/workflows/build.yml/badge.svg)](https://github.com/MihCWats/cursor-paws/actions/workflows/build.yml)
 
-A lightweight, cross-platform animated desktop pet & custom cursor companion for **Windows** and **macOS**—built from scratch with a zero-dependency 3D-projected HTML5 Canvas engine, procedural Web Audio sound synthesizer, and a tiny **~3.3 MB Tauri v2 (Rust)** native overlay.
+A lightweight, cross-platform animated desktop pet & custom cursor companion for **Windows** and **macOS**—built from scratch with its own 3D-projected plush engine and procedural sound synthesizer, in a tiny **~5.5 MB Tauri v2 (Rust)** app.
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/f2f3072c-2c8b-4913-8163-2f8dd6fa9aa2" alt="Cursor Paws — Live Demo" width="100%" />
@@ -17,7 +17,7 @@ A lightweight, cross-platform animated desktop pet & custom cursor companion for
 Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com/MihCWats/cursor-paws/releases):
 
 - **Windows 10 / 11:**
-  - **Portable (`cursor-paws-portable-windows-x64.exe`, ~3.3 MB):** No installer required—download and double-click to run! Uses Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
+  - **Portable (`cursor-paws-portable-windows-x64.exe`, ~5.5 MB):** No installer required—download and double-click to run! Only the optional Compatibility Mode needs Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
   - **Installer (`.msi` / `-setup.exe`):** Standard Windows installer (also installs WebView2 automatically if missing).
 - **macOS:**
   - **Disk Image (`.dmg`, Apple Silicon only):** Drag `Cursor Paws.app` into Applications and launch. Uses Apple's built-in WKWebView with zero external dependencies.
@@ -42,8 +42,10 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
   - **Fades when you want it to:** with **Fade Pet** in the tray menu, your pet turns see-through or hides completely while you type, so you can read the text under it, or once it has fallen asleep. It's back as soon as you use the mouse. Both are off by default.
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
   - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
-  - Dirty-rect transparent compositing + adaptive FPS (your screen's refresh rate while the pointer moves → `60fps` active → `30fps` idle → `15fps` asleep, `8fps` if it's faded → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
-  - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Cursor mode, Sound Effects (on by default), Double-Bump to Hide (which screen edge, or off), Fade Pet (while typing, while asleep), and Launch at Startup. The ones you rarely change are under **More**: White Outline, Pet Shadow, and Show in Screenshots and Screen Sharing (off by default, so your captures stay clean).
+  - **Drawn without a web view (Windows):** the app draws your pet itself, in two small windows just big enough for the pet and its pointer. On our test PC that took about a third of the CPU of the web view: 14% instead of 43% of one core while the mouse moves, 3% instead of 10% while the pet sleeps, and about 3.5 MB of memory instead of about 120 MB, as Task Manager counts it.
+  - **Compatibility Mode (Windows):** shows your pet in a web view instead, as on macOS. It looks the same but uses more CPU. If Cursor Paws ever crashes, it restarts in this mode by itself and tells you.
+  - Adaptive FPS: your screen's refresh rate while the pointer moves → `60fps` active → `30fps` idle → `15fps` asleep, `8fps` if it's faded → `0fps` paused.
+  - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Cursor mode, Sound Effects (on by default), Double-Bump to Hide (which screen edge, or off), Fade Pet (while typing, while asleep), and Launch at Startup. The ones you rarely change are under **More**: White Outline, Pet Shadow, Show in Screenshots and Screen Sharing (off by default, so your captures stay clean), and Compatibility Mode (Windows).
 
 <p align="center">
   <img src="assets/showcase-characters.png" alt="Cursor Paws — 11 Handcrafted 3D Characters and Matching Paw Cursors" width="100%" />
@@ -72,7 +74,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 
 - **100% offline & zero telemetry:** Cursor Paws makes zero network requests, collects zero data, and stores preferences solely in local app storage.
 - **Why does Windows use a mouse hook & cursor API?**
-  - Pointer position, shape, and clicks use lightweight `GetCursorPos` / `GetCursorInfo` / `GetAsyncKeyState` polling. A tiny lock-free `WH_MOUSE_LL` hook counts the scroll wheel and wakes the polling when you move, and never blocks input.
+  - Pointer position, shape, and clicks use lightweight `GetCursorPos` / `GetCursorInfo` / `GetAsyncKeyState` polling. A tiny `WH_MOUSE_LL` hook counts the scroll wheel, notes when the mouse moved to keep the pointer smooth, and wakes the polling. It never blocks input.
   - To fade while you type, it only asks the system when the last input happened (`GetLastInputInfo`), or on macOS how many keys were pressed. It never sees which keys.
   - Custom cursor modes (`Red Laser Dot` / `Cat Paw`) temporarily replace standard OS cursors via `SetSystemCursor`, intentionally keep `OCR_CROSS` visible, auto-suspend during Windows Snipping Tool (`Win+Shift+S`), and always restore your system cursor on pause, quit, or panic.
 - **Unsigned binary notice (Windows SmartScreen / macOS Gatekeeper):**
@@ -90,7 +92,7 @@ Requires **Rust** (stable) and **Python 3** (no Node.js/npm required—the front
 python scripts/generate_icons.py
 python scripts/prepare_dist.py
 
-# 2. Build the standalone ~3.3 MB release executable
+# 2. Build the standalone ~5.5 MB release executable
 cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 
