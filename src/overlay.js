@@ -64,7 +64,7 @@ let inCaptures = saved?.captures === true; // seen in screenshots, recordings an
 let cursorToy = saved?.cursorToy ? (saved.cursorToy === 'yarn' ? 'paw' : saved.cursorToy) : 'laser';
 let hideEdge = typeof saved?.hideEdge === 'string' ? saved.hideEdge : 'top';
 let followSpeed = typeof saved?.followSpeed === 'number' ? saved.followSpeed : 1.0;
-synth.setEnabled(typeof saved?.sound === 'boolean' ? saved.sound : false);
+synth.setEnabled(typeof saved?.sound === 'boolean' ? saved.sound : true);
 if (typeof saved?.volume === 'number') synth.setVolume(saved.volume);
 
 let visible = true;

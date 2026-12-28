@@ -18,7 +18,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 static PET_VISIBLE: AtomicBool = AtomicBool::new(true);
 static CAT_HIDDEN: AtomicBool = AtomicBool::new(false);
 static HIDE_EDGE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-static SOUND_ENABLED: AtomicBool = AtomicBool::new(false);
+static SOUND_ENABLED: AtomicBool = AtomicBool::new(true);
 static STICKER_OUTLINE: AtomicBool = AtomicBool::new(false);
 static PET_SHADOW: AtomicBool = AtomicBool::new(false);
 static SHOW_IN_CAPTURES: AtomicBool = AtomicBool::new(false);
@@ -443,7 +443,7 @@ fn main() {
             let item_hide = CheckMenuItem::with_id(app, "hide_cat", "Hide Pet", true, false, None::<&str>)?;
             let pause_label = if cfg!(target_os = "macos") { "Pause All  (Ctrl+Option+Cmd+C)" } else { "Pause All  (Ctrl+Alt+C)" };
             let item_toggle = CheckMenuItem::with_id(app, "toggle", pause_label, true, false, None::<&str>)?;
-            let item_sound = CheckMenuItem::with_id(app, "sound", "Sound Effects", true, false, None::<&str>)?;
+            let item_sound = CheckMenuItem::with_id(app, "sound", "Sound Effects", true, true, None::<&str>)?;
             let item_outline = CheckMenuItem::with_id(app, "outline", "White Outline", true, false, None::<&str>)?;
             let item_shadow = CheckMenuItem::with_id(app, "shadow", "Pet Shadow", true, false, None::<&str>)?;
             let item_captures = CheckMenuItem::with_id(

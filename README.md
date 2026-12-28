@@ -42,7 +42,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
   - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
   - Dirty-rect transparent compositing + adaptive FPS (your screen's refresh rate while the pointer moves → `60fps` active → `30fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
-  - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Cursor mode, Sound Effects (off by default), Double-Bump to Hide (which screen edge, or off), and Launch at Startup. The ones you rarely change are under **More**: White Outline, Pet Shadow, and Show in Screenshots and Screen Sharing (off by default, so your captures stay clean).
+  - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Cursor mode, Sound Effects (on by default), Double-Bump to Hide (which screen edge, or off), and Launch at Startup. The ones you rarely change are under **More**: White Outline, Pet Shadow, and Show in Screenshots and Screen Sharing (off by default, so your captures stay clean).
 
 <p align="center">
   <img src="assets/showcase-characters.png" alt="Cursor Paws — 11 Handcrafted 3D Characters and Matching Paw Cursors" width="100%" />
