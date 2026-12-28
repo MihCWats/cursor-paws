@@ -4,7 +4,7 @@
 [![Platform: Windows & macOS](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-2b2b30.svg)](#download--install)
 [![Build](https://github.com/MihCWats/cursor-paws/actions/workflows/build.yml/badge.svg)](https://github.com/MihCWats/cursor-paws/actions/workflows/build.yml)
 
-A lightweight, cross-platform animated desktop pet & custom cursor companion for **Windows** and **macOS**—built from scratch with its own 3D-projected plush engine and procedural sound synthesizer, in a tiny **~5.5 MB Tauri v2 (Rust)** app.
+A lightweight, cross-platform animated desktop pet & custom cursor companion for **Windows** and **macOS**—built from scratch with its own 3D-projected plush engine and procedural sound synthesizer, in a tiny **~5.3 MB Tauri v2 (Rust)** app.
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/f2f3072c-2c8b-4913-8163-2f8dd6fa9aa2" alt="Cursor Paws — Live Demo" width="100%" />
@@ -17,7 +17,7 @@ A lightweight, cross-platform animated desktop pet & custom cursor companion for
 Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com/MihCWats/cursor-paws/releases):
 
 - **Windows 10 / 11:**
-  - **Portable (`cursor-paws-portable-windows-x64.exe`, ~5.5 MB):** No installer required—download and double-click to run! Only the optional Compatibility Mode needs Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
+  - **Portable (`cursor-paws-portable-windows-x64.exe`, ~5.3 MB):** No installer required—download and double-click to run! Only the optional Compatibility Mode needs Microsoft Edge WebView2 (pre-installed on Windows 11 and updated Windows 10).
   - **Installer (`.msi` / `-setup.exe`):** Standard Windows installer (also installs WebView2 automatically if missing).
 - **macOS:**
   - **Disk Image (`.dmg`, Apple Silicon only):** Drag `Cursor Paws.app` into Applications and launch. Uses Apple's built-in WKWebView with zero external dependencies.
@@ -92,7 +92,7 @@ Requires **Rust** (stable) and **Python 3** (no Node.js/npm required—the front
 python scripts/generate_icons.py
 python scripts/prepare_dist.py
 
-# 2. Build the standalone ~5.5 MB release executable
+# 2. Build the standalone ~5.3 MB release executable
 cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 

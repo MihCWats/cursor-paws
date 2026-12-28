@@ -407,6 +407,7 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut last_activity = Instant::now();
         let mut last_check = Instant::now();
         let mut last_raise = Instant::now();
+        let mut above = std::ptr::null_mut(); // the window above ours that stays there, if any
         let mut last_cursor = (std::ptr::null_mut(), ("arrow", false));
         let mut shape = "arrow";
         // A full-screen video or game that hides the pointer has the screen to itself: the pet leaves until that is over, or
@@ -524,7 +525,10 @@ pub fn start_mouse_hook(app: AppHandle) {
                 prev_m = m;
 
                 let (named, blank) = pointer_shape(&mut last_cursor);
-                let next_shape = if blank && pet_away { "none" } else { named };
+                // Apps hide the pointer while you type. One that shows it again though the mouse hasn't moved was
+                // only nudged by the pet's window, see `Layer::new`
+                let still_typing = shape == "none" && typing.in_a_row > 0 && typing.moved == 0.0 && !crate::modes::is_compatible();
+                let next_shape = if blank && pet_away || still_typing { "none" } else { named };
                 if next_shape != shape {
                     shape = next_shape;
                     tell(&app, "pet-shape", shape);
@@ -539,8 +543,10 @@ pub fn start_mouse_hook(app: AppHandle) {
 
                 if last_raise.elapsed() >= Duration::from_millis(118 * resting) {
                     last_raise = Instant::now();
-                    if let Some((pet, pointer)) = windows {
-                        // Without the page the pointer has a window of its own, which goes up with the pet's and stays above
+                    // Without the page the pointer has a window of its own, which goes up with the pet's and stays above.
+                    // Those two only go up when something new is above them, since that too nudges the app under the mouse
+                    let raise = windows.filter(|(pet, pointer)| pet == pointer || GetWindow(*pointer, GW_HWNDPREV) != above);
+                    if let Some((pet, pointer)) = raise {
                         let alone = if pet == pointer { SWP_NOOWNERZORDER } else { 0 };
                         SetWindowPos(
                             pet,
@@ -551,6 +557,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | alone,
                         );
+                        above = GetWindow(pointer, GW_HWNDPREV);
                     }
                 }
 

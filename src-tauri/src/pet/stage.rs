@@ -164,6 +164,8 @@ struct Layer {
     bits: *mut u8,
     w: i32,
     h: i32,
+    room: i32, // pixels to spare on each side
+    place: [i32; 4], // left, top, right and bottom on its screen
     shown: bool,
 }
 
@@ -175,8 +177,10 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
 }
 
 impl Layer {
-    /// `below` is the window that always stays under this one.
-    unsafe fn new(below: HWND) -> Self {
+    /// `below` is the window that always stays under this one. With some `room` it stays where it is while its picture
+    /// changes a little: whenever a window moves or grows, Windows tells the app under the mouse that the mouse has
+    /// moved, and apps that hide the pointer while you type show it again.
+    unsafe fn new(below: HWND, room: i32) -> Self {
         let name: Vec<u16> = "CursorPawsLayer\0".encode_utf16().collect();
         let mut class: WNDCLASSW = std::mem::zeroed();
         class.lpfnWndProc = Some(on_message);
@@ -188,7 +192,7 @@ impl Layer {
         let hwnd = CreateWindowExW(style, name.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 1, 1, below, no, class.hInstance, no);
         let yes = 1u32;
         DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK as u32, &yes as *const u32 as _, 4);
-        Self { hwnd, dc: CreateCompatibleDC(no), bitmap: no, bits: std::ptr::null_mut(), w: 0, h: 0, shown: false }
+        Self { hwnd, dc: CreateCompatibleDC(no), bitmap: no, bits: std::ptr::null_mut(), w: 0, h: 0, room, place: [0; 4], shown: false }
     }
 
     /// Makes room for a picture, with some to spare so this isn't needed for every frame.
@@ -221,19 +225,33 @@ impl Layer {
 
     /// Shows what `draw` draws in this area of the screen, in units. Nothing of it gets onto the next screen.
     unsafe fn show(&mut self, screen: &Screen, area: [f64; 4], solid: f64, draw: impl FnOnce(&mut Canvas)) {
-        let left = ((area[0] * screen.zoom).floor() - 1.0).max(0.0);
-        let top = ((area[1] * screen.zoom).floor() - 1.0).max(0.0);
-        let w = (((area[2] * screen.zoom).ceil() + 1.0).min(screen.w) - left) as i32;
-        let h = (((area[3] * screen.zoom).ceil() + 1.0).min(screen.h) - top) as i32;
-        if w < 1 || h < 1 || !self.fit(w, h) {
+        let (right, bottom) = (screen.w as i32, screen.h as i32);
+        let need = [
+            ((area[0] * screen.zoom).floor() as i32 - 1).max(0),
+            ((area[1] * screen.zoom).floor() as i32 - 1).max(0),
+            ((area[2] * screen.zoom).ceil() as i32 + 1).min(right),
+            ((area[3] * screen.zoom).ceil() as i32 + 1).min(bottom),
+        ];
+        if need[0] >= need[2] || need[1] >= need[3] {
+            return self.hide();
+        }
+        let spare = [need[0] - self.place[0], need[1] - self.place[1], self.place[2] - need[2], self.place[3] - need[3]];
+        let fits = spare.iter().all(|s| *s >= 0) && self.place[2] <= right && self.place[3] <= bottom;
+        if !fits || spare[0] + spare[2] > self.room * 5 || spare[1] + spare[3] > self.room * 5 {
+            let room = self.room;
+            self.place = [(need[0] - room).max(0), (need[1] - room).max(0), (need[2] + room).min(right), (need[3] + room).min(bottom)];
+        }
+        let [left, top, right, bottom] = self.place;
+        let (w, h) = (right - left, bottom - top);
+        if !self.fit(w, h) {
             return self.hide();
         }
         let pixels = std::slice::from_raw_parts_mut(self.bits, (self.w * h * 4) as usize);
         let Some(mut picture) = PixmapMut::from_bytes(pixels, self.w as u32, h as u32) else { return };
         picture.fill(Color::TRANSPARENT);
-        draw(&mut Canvas::new(picture, screen.zoom, -left, -top));
+        draw(&mut Canvas::new(picture, screen.zoom, -left as f64, -top as f64));
 
-        let at = POINT { x: (screen.x + left) as i32, y: (screen.y + top) as i32 };
+        let at = POINT { x: screen.x as i32 + left, y: screen.y as i32 + top };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -282,8 +300,8 @@ unsafe fn run(app: AppHandle, prefs: Prefs, mut on: bool) {
     }
     let bell = BELL.load(Ordering::Acquire) as HANDLE;
     let timer = CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    let mut pet = Layer::new(no);
-    let mut dot = Layer::new(pet.hwnd);
+    let mut pet = Layer::new(no, 32);
+    let mut dot = Layer::new(pet.hwnd, 0);
     assert!(!pet.hwnd.is_null() && !dot.hwnd.is_null(), "no windows for the pet"); // then the page has to show it
     show_in_captures([&pet, &dot], prefs.captures);
     PET_WINDOW.store(pet.hwnd as isize, Ordering::Release);
