@@ -1,6 +1,6 @@
 [package]
 name = "cursor-paws"
-version = "3.4.0"
+version = "3.4.1"
 description = "Cross-platform animated desktop pet and custom cursor companion for Windows and macOS"
 authors = ["MihCWats"]
 license = "MIT"
