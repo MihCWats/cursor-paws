@@ -17,6 +17,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 
 static PET_VISIBLE: AtomicBool = AtomicBool::new(true);
 static CAT_HIDDEN: AtomicBool = AtomicBool::new(false);
+static HIDE_EDGE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static SOUND_ENABLED: AtomicBool = AtomicBool::new(false);
 static STICKER_OUTLINE: AtomicBool = AtomicBool::new(false);
 static PET_SHADOW: AtomicBool = AtomicBool::new(false);
@@ -386,16 +387,33 @@ fn build_tray_icon_image(hidden: bool) -> Image<'static> {
     Image::new_owned(rgba, SIZE, SIZE)
 }
 
+/// What the tray icon says when the mouse rests on it.
+fn tray_tip() -> String {
+    let hidden = CAT_HIDDEN.load(Ordering::Relaxed);
+    let edge = HIDE_EDGE.lock().map(|e| e.clone()).unwrap_or_default();
+    match (hidden, edge.as_str()) {
+        (true, "off") => "Cursor Paws (Hidden — click to summon)".into(),
+        (true, _) => "Cursor Paws (Hidden — click or double-bump edge to summon)".into(),
+        (false, "off") => "Cursor Paws (Click to hide)".into(),
+        (false, edge) => format!("Cursor Paws (Click or double-bump {} edge to hide)", if edge.is_empty() { "top" } else { edge }),
+    }
+}
+
+fn set_hide_edge(app: &AppHandle, checks: &TrayChecks, edge: &str) {
+    checks.set_edge(edge);
+    if let Ok(mut current) = HIDE_EDGE.lock() {
+        *current = edge.to_string();
+    }
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(tray_tip()));
+    }
+}
+
 fn update_tray_hidden_visual(app: &AppHandle, hidden: bool) {
     CAT_HIDDEN.store(hidden, Ordering::Relaxed);
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_icon(Some(build_tray_icon_image(hidden)));
-        let tip = if hidden {
-            "Cursor Paws (Hidden — double-bump edge or click to summon)"
-        } else {
-            "Cursor Paws (Click or double-bump top edge to hide)"
-        };
-        let _ = tray.set_tooltip(Some(tip));
+        let _ = tray.set_tooltip(Some(tray_tip()));
     }
 }
 
@@ -422,7 +440,7 @@ fn main() {
             mouse_hook::start_mouse_hook(handle.clone());
 
             // Build System Tray / macOS Menu Bar menu with standardized native checkmarks for all active options!
-            let item_hide = CheckMenuItem::with_id(app, "hide_cat", "Hide Pet  (Double-Bump Edge)", true, false, None::<&str>)?;
+            let item_hide = CheckMenuItem::with_id(app, "hide_cat", "Hide Pet", true, false, None::<&str>)?;
             let pause_label = if cfg!(target_os = "macos") { "Pause All  (Ctrl+Option+Cmd+C)" } else { "Pause All  (Ctrl+Alt+C)" };
             let item_toggle = CheckMenuItem::with_id(app, "toggle", pause_label, true, false, None::<&str>)?;
             let item_sound = CheckMenuItem::with_id(app, "sound", "Sound Effects", true, false, None::<&str>)?;
@@ -446,7 +464,7 @@ fn main() {
             )?;
             let item_quit = MenuItem::with_id(app, "quit", "Quit Cursor Paws", true, None::<&str>)?;
 
-            let edge_submenu = Submenu::new(app, "Hide Edge (Double-Bump)", true)?;
+            let edge_submenu = Submenu::new(app, "Double-Bump to Hide", true)?;
             let mut edge_items = Vec::new();
             for (id, label) in HIDE_EDGES {
                 let mi = CheckMenuItem::with_id(app, format!("edge:{}", id), *label, true, *id == "top", None::<&str>)?;
@@ -505,7 +523,7 @@ fn main() {
 
             // Sync ALL restored preferences from overlay immediately on launch so every tray checkmark is accurate!
             let checks_init = checks.clone();
-            let captures_handle = handle.clone();
+            let prefs_handle = handle.clone();
             app.listen("overlay-init-prefs", move |event| {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(event.payload()) {
                     if let Some(toy) = val.get("cursorToy").and_then(|v| v.as_str()) {
@@ -522,7 +540,7 @@ fn main() {
                         checks_init.set_shadow(sh);
                     }
                     if let Some(show) = val.get("captures").and_then(|v| v.as_bool()) {
-                        show_in_captures(&captures_handle, show);
+                        show_in_captures(&prefs_handle, show);
                         checks_init.set_captures(show);
                     }
                     if let Some(out) = val.get("outline").and_then(|v| v.as_bool()) {
@@ -530,7 +548,7 @@ fn main() {
                         checks_init.set_outline(out);
                     }
                     if let Some(edge) = val.get("hideEdge").and_then(|v| v.as_str()) {
-                        checks_init.set_edge(edge);
+                        set_hide_edge(&prefs_handle, &checks_init, edge);
                     }
                     if let Some(skin_id) = val.get("skinId").and_then(|v| v.as_str()) {
                         checks_init.set_skin(skin_id);
@@ -569,8 +587,7 @@ fn main() {
             });
 
             // What you set once and then leave alone
-            let more_submenu =
-                Submenu::with_items(app, "More", true, &[&item_outline, &item_shadow, &edge_submenu, &item_captures])?;
+            let more_submenu = Submenu::with_items(app, "More", true, &[&item_outline, &item_shadow, &item_captures])?;
             let menu = Menu::with_items(
                 app,
                 &[
@@ -580,6 +597,7 @@ fn main() {
                     &toy_submenu,
                     &PredefinedMenuItem::separator(app)?,
                     &item_hide,
+                    &edge_submenu,
                     &item_toggle,
                     &item_sound,
                     &PredefinedMenuItem::separator(app)?,
@@ -592,7 +610,7 @@ fn main() {
             let checks_menu = checks.clone();
             TrayIconBuilder::with_id("main-tray")
                 .icon(build_tray_icon_image(false))
-                .tooltip("Cursor Paws (Click or double-bump top edge to hide)")
+                .tooltip(tray_tip())
                 .menu(&menu)
                 .on_menu_event(move |app, event| {
                     let id = event.id.as_ref();
@@ -600,7 +618,7 @@ fn main() {
                         // Overlay responds with overlay-cat-hidden to keep icon + checkmark synced
                         let _ = app.emit_to("overlay", "tray-toggle-hide-cat", true);
                     } else if let Some(edge_id) = id.strip_prefix("edge:") {
-                        checks_menu.set_edge(edge_id);
+                        set_hide_edge(app, &checks_menu, edge_id);
                         let _ = app.emit_to("overlay", "tray-set-hide-edge", edge_id);
                     } else if id == "toggle" {
                         toggle_pet(app, &checks_menu);
