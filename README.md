@@ -39,10 +39,10 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 - **Quick Hide & Scurry (Mouse-Only, Zero App Conflicts)**
   - **Double-bump the top screen edge** (or pick **Hide Pet** in the tray menu) to send your pet off-screen: it crouches, wiggles and dashes away—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet back: it peeks in over the edge, looks around and hops in!
   - **Leaves films alone (Windows):** when a full-screen video or game hides the mouse, your pet slips away without a sound. Pausing or skipping doesn't bring it back: it waits until you leave full screen or really use the mouse again.
-  - **Fades while you type:** your pet turns see-through so you can read the text under it, and it's back as soon as you use the mouse. **Fade Pet** in the tray menu can also hide it completely, switch this off, or fade it once it has fallen asleep.
+  - **Fades when you want it to:** with **Fade Pet** in the tray menu, your pet turns see-through or hides completely while you type, so you can read the text under it, or once it has fallen asleep. It's back as soon as you use the mouse. Both are off by default.
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
   - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
-  - Dirty-rect transparent compositing + adaptive FPS (your screen's refresh rate while the pointer moves → `60fps` active → `30fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
+  - Dirty-rect transparent compositing + adaptive FPS (your screen's refresh rate while the pointer moves → `60fps` active → `30fps` idle → `15fps` asleep, `8fps` if it's faded → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
   - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Cursor mode, Sound Effects (on by default), Double-Bump to Hide (which screen edge, or off), Fade Pet (while typing, while asleep), and Launch at Startup. The ones you rarely change are under **More**: White Outline, Pet Shadow, and Show in Screenshots and Screen Sharing (off by default, so your captures stay clean).
 
 <p align="center">

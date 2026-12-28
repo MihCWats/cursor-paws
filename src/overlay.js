@@ -65,8 +65,8 @@ let petShadow = typeof saved?.shadow === 'boolean' ? saved.shadow : false;
 let inCaptures = saved?.captures === true; // seen in screenshots, recordings and shared screens
 let cursorToy = saved?.cursorToy ? (saved.cursorToy === 'yarn' ? 'paw' : saved.cursorToy) : 'laser';
 let hideEdge = typeof saved?.hideEdge === 'string' ? saved.hideEdge : 'top';
-// While you type it would cover the text. A sleeping pet stays as it is, unless you want it to fade
-const fades = { typing: saved?.fades?.typing in FADES ? saved.fades.typing : 'see', asleep: saved?.fades?.asleep in FADES ? saved.fades.asleep : 'off' };
+// It can fade while you type, so it doesn't cover the text, and while it sleeps. Both are off until you want them
+const fades = { typing: saved?.fades?.typing in FADES ? saved.fades.typing : 'off', asleep: saved?.fades?.asleep in FADES ? saved.fades.asleep : 'off' };
 let followSpeed = typeof saved?.followSpeed === 'number' ? saved.followSpeed : 1.0;
 synth.setEnabled(typeof saved?.sound === 'boolean' ? saved.sound : true);
 if (typeof saved?.volume === 'number') synth.setVolume(saved.volume);
@@ -689,7 +689,7 @@ function frameInterval(now) {
     Math.hypot(cat.vx, cat.vy) > 12 ||
     (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
   if (isActive) return 16;
-  if (solid === 0 && isDreaming()) return 1000; // nothing to see until you wake it
+  if (isDreaming() && solid < 1) return solid === 0 ? 1000 : 133; // faded it does with fewer. At full strength the Zs would look choppy
   return cat.clip === 'sleep' ? 66 : 33;
 }
 
@@ -1378,8 +1378,9 @@ function renderFrame(now) {
       if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
       targetClip = 'sleep';
       if (cat.nap < 1) cat.clipTime = 0; // the first breath goes on from lying down, and with its sound
-      cat.nap = Math.max(1, cat.nap) + dt;
-      cat.clipTime += dt;
+      const slept = Math.min(0.2, elapsedMs * 0.001); // frames are further apart now than `dt` allows for
+      cat.nap = Math.max(1, cat.nap) + slept;
+      cat.clipTime += slept;
       targetU = (cat.clipTime / getClip('sleep').duration) % 1;
     }
   }

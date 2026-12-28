@@ -31,8 +31,8 @@ const HIDE_EDGES: &[(&str, &str)] = &[
     ("off", "Off"),
 ];
 
-/// When the pet can fade, and how much it does at first. Both choose from `FADES`.
-const FADE_TIMES: &[(&str, &str, &str)] = &[("typing", "While Typing", "see"), ("asleep", "While Asleep", "off")];
+/// When the pet can fade. Both choose from `FADES`, and are off at first.
+const FADE_TIMES: &[(&str, &str)] = &[("typing", "While Typing"), ("asleep", "While Asleep")];
 const FADES: &[(&str, &str)] = &[("off", "Off"), ("see", "See-Through"), ("hidden", "Hidden")];
 
 fn sync_os_cursor_visibility() {
@@ -485,13 +485,13 @@ fn main() {
             // The menu closes after every click, so both lists are in the open and each choice takes only one
             let fade_submenu = Submenu::new(app, "Fade Pet", true)?;
             let mut fade_items = Vec::new();
-            for (time, heading, at_first) in FADE_TIMES.iter().copied() {
+            for (time, heading) in FADE_TIMES.iter().copied() {
                 if !fade_items.is_empty() {
                     fade_submenu.append(&PredefinedMenuItem::separator(app)?)?;
                 }
                 fade_submenu.append(&MenuItem::new(app, heading, false, None::<&str>)?)?;
                 for (how, label) in FADES.iter().copied() {
-                    let mi = CheckMenuItem::with_id(app, format!("fade:{time}:{how}"), label, true, how == at_first, None::<&str>)?;
+                    let mi = CheckMenuItem::with_id(app, format!("fade:{time}:{how}"), label, true, how == "off", None::<&str>)?;
                     fade_submenu.append(&mi)?;
                     fade_items.push((time, how, mi));
                 }
@@ -576,7 +576,7 @@ fn main() {
                     if let Some(edge) = val.get("hideEdge").and_then(|v| v.as_str()) {
                         set_hide_edge(&prefs_handle, &checks_init, edge);
                     }
-                    for (time, _, _) in FADE_TIMES {
+                    for (time, _) in FADE_TIMES {
                         if let Some(how) = val.get("fades").and_then(|v| v.get(time)).and_then(|v| v.as_str()) {
                             checks_init.set_fade(time, how);
                         }
