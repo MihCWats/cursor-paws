@@ -26,6 +26,8 @@ const COZY_REST_YAW_L = Math.PI * 0.72;
 const REFRESH_SLACK = 5; // resting frames may come this much early, so each takes one screen refresh instead of two or three
 const WAKE_MOVE_DIST = 64;
 const DOZE_AT = 8.3; // seconds without the mouse until it is heard dozing off: its eyes close, and it sleeps at 9.3
+const FADES = { off: 1, see: 0.25, hidden: 0 }; // how much of the pet is left
+const DREAMING_AT = 5.5; // on the clock of cat.nap: its purring or snoring has all but gone, so it may fade
 const PETTING_REACH = 105; // it stays for petting this close to the pointer (at size 1)
 const PETTING_PACE = 1100; // faster than this (px/s) isn't stroking any more
 
@@ -63,6 +65,8 @@ let petShadow = typeof saved?.shadow === 'boolean' ? saved.shadow : false;
 let inCaptures = saved?.captures === true; // seen in screenshots, recordings and shared screens
 let cursorToy = saved?.cursorToy ? (saved.cursorToy === 'yarn' ? 'paw' : saved.cursorToy) : 'laser';
 let hideEdge = typeof saved?.hideEdge === 'string' ? saved.hideEdge : 'top';
+// While you type it would cover the text. A sleeping pet stays as it is, unless you want it to fade
+const fades = { typing: saved?.fades?.typing in FADES ? saved.fades.typing : 'see', asleep: saved?.fades?.asleep in FADES ? saved.fades.asleep : 'off' };
 let followSpeed = typeof saved?.followSpeed === 'number' ? saved.followSpeed : 1.0;
 synth.setEnabled(typeof saved?.sound === 'boolean' ? saved.sound : true);
 if (typeof saved?.volume === 'number') synth.setVolume(saved.volume);
@@ -70,6 +74,8 @@ if (typeof saved?.volume === 'number') synth.setVolume(saved.volume);
 let visible = true;
 let rafId = null;
 let frameTimer = null; // waits out the gap between frames while resting, instead of waking on every screen refresh
+let typing = false;
+let solid = 1; // how much of the pet shows, from 0 to 1 (see FADES)
 let repaintDue = false; // something changed that should show right away, however deep the rest
 
 // Cat-only hide/summon state (keeps active cursor pointer untouched!)
@@ -326,6 +332,7 @@ function persistCurrentPrefs() {
     captures: inCaptures,
     cursorToy,
     hideEdge,
+    fades,
     followSpeed,
   });
 }
@@ -644,6 +651,20 @@ function followRadius() {
   return (42 + (cat.following ? 0 : 7)) * scale;
 }
 
+const isDreaming = () => cat.nap > DREAMING_AT;
+
+function solidGoal() {
+  return Math.min(typing ? FADES[fades.typing] : 1, isDreaming() ? FADES[fades.asleep] : 1);
+}
+
+/** Fades the pet out and back in. It is there at once when you use the mouse, and takes its time when you only stop typing. */
+function stepSolid(dt, now) {
+  const goal = solidGoal();
+  const called = now - lastPointerMoveAt < 400 || cat.oneShot || cat.dragging || cat.roll.active;
+  const seconds = goal < solid ? (typing ? 0.45 : 2.5) : called ? 0.15 : 0.9;
+  solid = goal < solid ? Math.max(goal, solid - dt / seconds) : Math.min(goal, solid + dt / seconds);
+}
+
 /** Milliseconds between frames: smooth while anything moves, slower the deeper the rest. */
 function frameInterval(now) {
   const pointerMoving = now - lastPointerMoveAt < 240;
@@ -654,6 +675,7 @@ function frameInterval(now) {
 
   const isActive =
     toyMoving ||
+    solid !== solidGoal() ||
     catHideState !== 'shown' ||
     cat.dragging ||
     cat.oneShot !== null ||
@@ -667,6 +689,7 @@ function frameInterval(now) {
     Math.hypot(cat.vx, cat.vy) > 12 ||
     (!isRestingAsleep() && (pointerMoving || Math.hypot(pointer.x - cat.x, pointer.y - cat.y) > followRadius()));
   if (isActive) return 16;
+  if (solid === 0 && isDreaming()) return 1000; // nothing to see until you wake it
   return cat.clip === 'sleep' ? 66 : 33;
 }
 
@@ -698,6 +721,7 @@ async function connectTauriEvents() {
       followSpeed,
       cursorToy,
       hideEdge,
+      fades,
       sound: synth.enabled,
       outline: stickerOutline,
       shadow: petShadow,
@@ -805,6 +829,10 @@ async function connectTauriEvents() {
     hand.held = Boolean(e.payload);
   });
 
+  await listen('pet-typing', (e) => {
+    typing = Boolean(e.payload);
+  });
+
   await listen('pet-shape', (e) => {
     hand.shape = String(e.payload);
   });
@@ -894,6 +922,13 @@ async function connectTauriEvents() {
       edgeBump.phase = 0;
       persistCurrentPrefs();
     }
+  });
+
+  await listen('tray-set-fade', (e) => {
+    const [time, how] = e.payload || [];
+    if (!(time in fades) || !(how in FADES)) return;
+    fades[time] = how;
+    persistCurrentPrefs();
   });
 
   await listen('tray-select-skin', (e) => {
@@ -1018,12 +1053,18 @@ function loop(now) {
 
 /** Draws the pet and remembers the area to clear. `flip` hangs it upside down from its feet. */
 function drawPet(renderScale, flip = false) {
+  if (solid === 0) {
+    prevCatRect = null;
+    petLayer.ready = false;
+    return;
+  }
   const above = Math.ceil(125 * renderScale);
   const below = Math.ceil(46 * renderScale);
   const wide = Math.ceil(105 * renderScale);
   prevCatRect = { x: Math.floor(cat.x - wide), y: Math.floor(cat.y - (flip ? below : above)), w: wide * 2, h: above + below };
 
-  const g = petLayer.wanted ? openPetLayer(prevCatRect) : ctx;
+  const layered = petLayer.wanted || solid < 1; // a see-through pet is drawn whole first, or its parts would show through each other
+  const g = layered ? openPetLayer(prevCatRect) : ctx;
   const options = { x: cat.x, y: cat.y, scale: renderScale, yaw: cat.yaw, showShadow: petShadow && !flip, showFx: true, stickerOutline };
   if (flip) {
     g.save();
@@ -1034,8 +1075,8 @@ function drawPet(renderScale, flip = false) {
   } else {
     renderCat(g, cat.pose, skin, options);
   }
-  petLayer.ready = petLayer.wanted;
-  if (petLayer.ready) stampPet();
+  petLayer.ready = layered;
+  if (layered) stampPet();
 }
 
 /** An empty layer for the pet, lined up with the screen's pixels so that stamping it changes nothing. */
@@ -1059,6 +1100,7 @@ function stampPet() {
   const { x, y, w, h } = petLayer;
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = solid;
   ctx.drawImage(petLayer.canvas, 0, 0, w, h, x, y, w, h);
   ctx.restore();
 }
@@ -1150,6 +1192,7 @@ function renderFrame(now) {
 
   const dt = Math.min(0.08, elapsedMs * 0.001);
   lastRenderTime = now;
+  stepSolid(dt, now);
 
   // Dirty-rect clearing (only clear cat & pointer regions!)
   if (prevCatRect) ctx.clearRect(prevCatRect.x, prevCatRect.y, prevCatRect.w, prevCatRect.h);
@@ -1330,7 +1373,7 @@ function renderFrame(now) {
       targetClip = 'lieDown';
       targetU = clamp((cat.idleSeconds - 7.2) / 2.1, 0, 1);
       cat.nap = Math.max(0.01, targetU * 0.99);
-      if (cat.idleSeconds >= DOZE_AT && cat.idleSeconds - dt < DOZE_AT) synth.playDoze(skin.voice, 9.3 - DOZE_AT);
+      if (cat.idleSeconds >= DOZE_AT && cat.idleSeconds - dt < DOZE_AT && solid > 0) synth.playDoze(skin.voice, 9.3 - DOZE_AT);
     } else {
       if (!cat.sleepAnchor) cat.sleepAnchor = { x: pointer.x, y: pointer.y };
       targetClip = 'sleep';

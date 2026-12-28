@@ -2,12 +2,46 @@
 // - Windows: GetCursorPos + GetAsyncKeyState (clicks, hold-and-drag) every 7 ms while the mouse is in use and
 //   25 times a second at rest, woken by the first movement through a lock-free WH_MOUSE_LL hook that also counts the wheel.
 //   Plus the shape Windows would show, Snipping Tool cursor safety and HWND_TOPMOST re-assertion.
+//   It also notices that someone types, only from when Windows last had any input. Which keys is never looked at.
 // - macOS: CoreGraphics CGEventGetLocation + CGEventSourceButtonState at a similar pace (zero Accessibility prompts!).
+//   Typing shows in how many keys were pressed so far, again without which ones.
 
 use serde::Serialize;
 use tauri::AppHandle;
 #[cfg(not(windows))]
 use tauri::Emitter;
+
+/// Notices that you are typing, so the pet can fade and leave the text readable. It takes about three keys in a row, so that
+/// a shortcut doesn't count, and it is over 3 seconds after the last one or as soon as you use the mouse.
+#[cfg(any(windows, target_os = "macos"))]
+struct TypingWatch {
+    typing: bool,
+    in_a_row: u32, // keys going down or up, so two for each
+    last_key: std::time::Instant,
+    moved: f64, // how far the mouse has moved since the last key. A small bump of the desk isn't using it
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl TypingWatch {
+    fn new() -> Self {
+        Self { typing: false, in_a_row: 0, last_key: std::time::Instant::now(), moved: 0.0 }
+    }
+
+    fn key(&mut self, times: u32) {
+        self.in_a_row = if self.last_key.elapsed().as_millis() < 1000 { self.in_a_row.saturating_add(times) } else { times };
+        self.last_key = std::time::Instant::now();
+        self.moved = 0.0;
+    }
+
+    /// Whether you are typing, if that has just changed.
+    fn update(&mut self, mouse_used: bool) -> Option<bool> {
+        if mouse_used || self.moved > 12.0 || self.last_key.elapsed().as_millis() > 3000 {
+            self.in_a_row = 0;
+        }
+        let typing = self.in_a_row >= 6 || self.typing && self.in_a_row > 0;
+        (std::mem::replace(&mut self.typing, typing) != typing).then_some(typing)
+    }
+}
 
 #[derive(Clone, Serialize)]
 pub struct PointerPayload {
@@ -48,7 +82,7 @@ fn tell<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
 
 #[cfg(windows)]
 pub fn start_mouse_hook(app: AppHandle) {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
     use std::sync::OnceLock;
     use std::thread::Thread;
     use std::time::{Duration, Instant};
@@ -69,7 +103,7 @@ pub fn start_mouse_hook(app: AppHandle) {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetCursorInfo, GetCursorPos,
@@ -305,7 +339,15 @@ pub fn start_mouse_hook(app: AppHandle) {
         last.1
     }
 
+    /// When Windows last had any input, mouse or keyboard, in its own milliseconds.
+    unsafe fn last_input() -> u32 {
+        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        GetLastInputInfo(&mut info);
+        info.dwTime
+    }
+
     static SCROLL_ACCUM: AtomicI32 = AtomicI32::new(0);
+    static LAST_MOUSE_INPUT: AtomicU32 = AtomicU32::new(0); // on the same clock as `last_input`
     static POLLER: OnceLock<Thread> = OnceLock::new();
     static NAPPING: AtomicBool = AtomicBool::new(false);
 
@@ -315,10 +357,13 @@ pub fn start_mouse_hook(app: AppHandle) {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && wparam as u32 == WM_MOUSEWHEEL {
+        if code >= 0 {
             let info = &*(lparam as *const MSLLHOOKSTRUCT);
-            let delta = ((info.mouseData >> 16) as i16) as i32;
-            SCROLL_ACCUM.fetch_add(delta, Ordering::Relaxed);
+            LAST_MOUSE_INPUT.store(info.time, Ordering::Relaxed);
+            if wparam as u32 == WM_MOUSEWHEEL {
+                let delta = ((info.mouseData >> 16) as i16) as i32;
+                SCROLL_ACCUM.fetch_add(delta, Ordering::Relaxed);
+            }
         }
         if NAPPING.swap(false, Ordering::Relaxed) {
             if let Some(poller) = POLLER.get() {
@@ -364,6 +409,8 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut pet_away = false;
         let mut away_since: Option<Instant> = None; // when that was about to change
         let mut moved_since_away = 0.0_f64; // pixels the mouse has travelled since the pointer showed again. One screen width brings it back
+        let mut typing = TypingWatch::new();
+        let mut seen_input = unsafe { last_input() };
         // Looked up once: asking for it takes a round trip through the main thread, and it never changes
         let mut overlay_hwnd: Option<HWND> = None;
 
@@ -387,8 +434,12 @@ pub fn start_mouse_hook(app: AppHandle) {
                 let mut pt = POINT { x: 0, y: 0 };
                 let t = start.elapsed().as_secs_f64() * 1000.0;
                 if GetCursorPos(&mut pt) != 0 && (pt.x != prev_x || pt.y != prev_y) {
-                    if pet_away && prev_x != i32::MIN {
-                        moved_since_away += ((pt.x - prev_x) as f64).hypot((pt.y - prev_y) as f64);
+                    if prev_x != i32::MIN {
+                        let moved = ((pt.x - prev_x) as f64).hypot((pt.y - prev_y) as f64);
+                        typing.moved += moved;
+                        if pet_away {
+                            moved_since_away += moved;
+                        }
                     }
                     prev_x = pt.x;
                     prev_y = pt.y;
@@ -579,6 +630,19 @@ pub fn start_mouse_hook(app: AppHandle) {
                 tell(&app, "pet-scroll", ScrollPayload { delta: scroll });
             }
 
+            // Input that isn't from the mouse is a key going down or up
+            let input = unsafe { last_input() };
+            if input != seen_input {
+                seen_input = input;
+                let since_mouse = input.wrapping_sub(LAST_MOUSE_INPUT.load(Ordering::Relaxed)) as i32;
+                if !had_activity && since_mouse > 30 {
+                    typing.key(1);
+                }
+            }
+            if let Some(types) = typing.update(prev_l || prev_r || prev_m || scroll != 0) {
+                tell(&app, "pet-typing", types);
+            }
+
             if had_activity {
                 last_activity = Instant::now();
             }
@@ -616,9 +680,12 @@ pub fn start_mouse_hook(app: AppHandle) {
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CFRelease(cf: *const c_void);
         fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+        fn CGEventSourceCounterForEventType(state_id: i32, event_type: u32) -> u32;
     }
 
     const COMBINED_SESSION: i32 = 0;
+    const KEY_DOWN: u32 = 10;
+    const SCROLL_WHEEL: u32 = 22;
 
     std::thread::spawn(move || {
         let mut prev_l = false;
@@ -632,6 +699,10 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut cur_mon = (0.0_f64, 0.0_f64, 1920.0_f64, 1080.0_f64);
         let start = Instant::now();
         let mut last_activity = Instant::now();
+        let mut typing = TypingWatch::new();
+        let count = |event_type| unsafe { CGEventSourceCounterForEventType(COMBINED_SESSION, event_type) };
+        let mut keys = count(KEY_DOWN);
+        let mut scrolls = count(SCROLL_WHEEL);
 
         if let Some(overlay) = app.get_webview_window("overlay") {
             if let Ok(Some(m)) = overlay.primary_monitor() {
@@ -650,6 +721,7 @@ pub fn start_mouse_hook(app: AppHandle) {
                     let pt = CGEventGetLocation(ev);
                     CFRelease(ev);
                     if (pt.x - prev_x).abs() > 0.5 || (pt.y - prev_y).abs() > 0.5 {
+                        typing.moved += (pt.x - prev_x).hypot(pt.y - prev_y);
                         prev_x = pt.x;
                         prev_y = pt.y;
                         last_activity = Instant::now();
@@ -722,6 +794,18 @@ pub fn start_mouse_hook(app: AppHandle) {
                 prev_r = r;
                 prev_m = m;
             }
+
+            let keys_now = count(KEY_DOWN);
+            let scrolls_now = count(SCROLL_WHEEL);
+            if keys_now != keys {
+                typing.key(2 * keys_now.wrapping_sub(keys).min(3)); // it counts them going down only
+            }
+            if let Some(types) = typing.update(prev_l || prev_r || prev_m || scrolls_now != scrolls) {
+                tell(&app, "pet-typing", types);
+            }
+            keys = keys_now;
+            scrolls = scrolls_now;
+
             let in_use = last_activity.elapsed() < Duration::from_millis(120);
             std::thread::sleep(Duration::from_millis(if in_use { 7 } else { 20 }));
         }

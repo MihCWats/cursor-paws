@@ -39,10 +39,11 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 - **Quick Hide & Scurry (Mouse-Only, Zero App Conflicts)**
   - **Double-bump the top screen edge** (or pick **Hide Pet** in the tray menu) to send your pet off-screen: it crouches, wiggles and dashes away—your pointer smoothly switches to a crisp high-contrast white dot so it stays easy to see on dark & light apps. Double-bump again to call your pet back: it peeks in over the edge, looks around and hops in!
   - **Leaves films alone (Windows):** when a full-screen video or game hides the mouse, your pet slips away without a sound. Pausing or skipping doesn't bring it back: it waits until you leave full screen or really use the mouse again.
+  - **Fades while you type:** your pet turns see-through so you can read the text under it, and it's back as soon as you use the mouse. **Fade Pet** in the tray menu can also hide it completely, switch this off, or fade it once it has fallen asleep.
 - **Multi-Monitor, Launch at Startup & Ultra-Low CPU**
   - Automatically follows your cursor across multiple displays (including mixed DPI scaling).
   - Dirty-rect transparent compositing + adaptive FPS (your screen's refresh rate while the pointer moves → `60fps` active → `30fps` idle → `15fps` sleep → `0fps` paused) for low CPU usage and minimal RAM with a single lightweight overlay window.
-  - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Cursor mode, Sound Effects (on by default), Double-Bump to Hide (which screen edge, or off), and Launch at Startup. The ones you rarely change are under **More**: White Outline, Pet Shadow, and Show in Screenshots and Screen Sharing (off by default, so your captures stay clean).
+  - Standardized system tray / menu bar checkmarks for every active option: Pet Size (`Tiny 50%` → `Giant 210%`, default `Big 145%`), Follow Speed (`Chill`–`Turbo`), Cursor mode, Sound Effects (on by default), Double-Bump to Hide (which screen edge, or off), Fade Pet (while typing, while asleep), and Launch at Startup. The ones you rarely change are under **More**: White Outline, Pet Shadow, and Show in Screenshots and Screen Sharing (off by default, so your captures stay clean).
 
 <p align="center">
   <img src="assets/showcase-characters.png" alt="Cursor Paws — 11 Handcrafted 3D Characters and Matching Paw Cursors" width="100%" />
@@ -72,6 +73,7 @@ Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com
 - **100% offline & zero telemetry:** Cursor Paws makes zero network requests, collects zero data, and stores preferences solely in local app storage.
 - **Why does Windows use a mouse hook & cursor API?**
   - Pointer position, shape, and clicks use lightweight `GetCursorPos` / `GetCursorInfo` / `GetAsyncKeyState` polling. A tiny lock-free `WH_MOUSE_LL` hook counts the scroll wheel and wakes the polling when you move, and never blocks input.
+  - To fade while you type, it only asks the system when the last input happened (`GetLastInputInfo`), or on macOS how many keys were pressed. It never sees which keys.
   - Custom cursor modes (`Red Laser Dot` / `Cat Paw`) temporarily replace standard OS cursors via `SetSystemCursor`, intentionally keep `OCR_CROSS` visible, auto-suspend during Windows Snipping Tool (`Win+Shift+S`), and always restore your system cursor on pause, quit, or panic.
 - **Unsigned binary notice (Windows SmartScreen / macOS Gatekeeper):**
   - Pre-built open-source releases are currently unsigned, so Windows may show *"Windows protected your PC"* (**More info → Run anyway**) and macOS may ask you to allow the app in **System Settings → Privacy & Security**.

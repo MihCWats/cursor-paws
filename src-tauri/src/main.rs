@@ -31,6 +31,10 @@ const HIDE_EDGES: &[(&str, &str)] = &[
     ("off", "Off"),
 ];
 
+/// When the pet can fade, and how much it does at first. Both choose from `FADES`.
+const FADE_TIMES: &[(&str, &str, &str)] = &[("typing", "While Typing", "see"), ("asleep", "While Asleep", "off")];
+const FADES: &[(&str, &str)] = &[("off", "Off"), ("see", "See-Through"), ("hidden", "Hidden")];
+
 fn sync_os_cursor_visibility() {
     let should_hide = PET_VISIBLE.load(Ordering::Relaxed) && HIDE_OS_CURSOR_WANTED.load(Ordering::Relaxed);
     os_cursor::set_os_cursor_hidden(should_hide);
@@ -82,6 +86,7 @@ struct TrayChecks {
     captures: CheckMenuItem<tauri::Wry>,
     autostart: CheckMenuItem<tauri::Wry>,
     edges: Vec<(String, CheckMenuItem<tauri::Wry>)>,
+    fades: Vec<(&'static str, &'static str, CheckMenuItem<tauri::Wry>)>,
     toys: Vec<(String, CheckMenuItem<tauri::Wry>)>,
     skins: Vec<(String, CheckMenuItem<tauri::Wry>)>,
     sizes: Vec<(f64, CheckMenuItem<tauri::Wry>)>,
@@ -113,6 +118,11 @@ impl TrayChecks {
     fn set_edge(&self, active: &str) {
         for (k, item) in &self.edges {
             let _ = item.set_checked(k == active);
+        }
+    }
+    fn set_fade(&self, time: &str, active: &str) {
+        for (_, how, item) in self.fades.iter().filter(|(when, _, _)| *when == time) {
+            let _ = item.set_checked(*how == active);
         }
     }
     fn set_toy(&self, active: &str) {
@@ -472,6 +482,21 @@ fn main() {
                 edge_items.push(((*id).to_string(), mi));
             }
 
+            // The menu closes after every click, so both lists are in the open and each choice takes only one
+            let fade_submenu = Submenu::new(app, "Fade Pet", true)?;
+            let mut fade_items = Vec::new();
+            for (time, heading, at_first) in FADE_TIMES.iter().copied() {
+                if !fade_items.is_empty() {
+                    fade_submenu.append(&PredefinedMenuItem::separator(app)?)?;
+                }
+                fade_submenu.append(&MenuItem::new(app, heading, false, None::<&str>)?)?;
+                for (how, label) in FADES.iter().copied() {
+                    let mi = CheckMenuItem::with_id(app, format!("fade:{time}:{how}"), label, true, how == at_first, None::<&str>)?;
+                    fade_submenu.append(&mi)?;
+                    fade_items.push((time, how, mi));
+                }
+            }
+
             let toy_submenu = Submenu::new(app, "Cursor", true)?;
             let mut toy_items = Vec::new();
             for (id, label) in CURSOR_TOYS {
@@ -515,6 +540,7 @@ fn main() {
                 captures: item_captures.clone(),
                 autostart: item_autostart.clone(),
                 edges: edge_items,
+                fades: fade_items,
                 toys: toy_items,
                 skins: skin_items,
                 sizes: size_items,
@@ -549,6 +575,11 @@ fn main() {
                     }
                     if let Some(edge) = val.get("hideEdge").and_then(|v| v.as_str()) {
                         set_hide_edge(&prefs_handle, &checks_init, edge);
+                    }
+                    for (time, _, _) in FADE_TIMES {
+                        if let Some(how) = val.get("fades").and_then(|v| v.get(time)).and_then(|v| v.as_str()) {
+                            checks_init.set_fade(time, how);
+                        }
                     }
                     if let Some(skin_id) = val.get("skinId").and_then(|v| v.as_str()) {
                         checks_init.set_skin(skin_id);
@@ -599,6 +630,7 @@ fn main() {
                     &PredefinedMenuItem::separator(app)?,
                     &item_hide,
                     &edge_submenu,
+                    &fade_submenu,
                     &item_toggle,
                     &PredefinedMenuItem::separator(app)?,
                     &more_submenu,
@@ -621,6 +653,9 @@ fn main() {
                     } else if let Some(edge_id) = id.strip_prefix("edge:") {
                         set_hide_edge(app, &checks_menu, edge_id);
                         let _ = app.emit_to("overlay", "tray-set-hide-edge", edge_id);
+                    } else if let Some((time, how)) = id.strip_prefix("fade:").and_then(|fade| fade.split_once(':')) {
+                        checks_menu.set_fade(time, how);
+                        let _ = app.emit_to("overlay", "tray-set-fade", (time, how));
                     } else if id == "toggle" {
                         toggle_pet(app, &checks_menu);
                     } else if id == "sound" {
