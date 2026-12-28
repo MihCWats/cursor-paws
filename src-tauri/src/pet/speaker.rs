@@ -133,7 +133,7 @@ impl Voice {
             *x += ((a as f64 + (b - a) as f64 * (self.at - i as f64)) * self.gain) as f32;
             self.gain += (self.goal - self.gain) * self.ease;
             self.at += self.step;
-            if self.at >= count as f64 {
+            if loops && self.at >= count as f64 {
                 self.at -= count as f64;
             }
         }
