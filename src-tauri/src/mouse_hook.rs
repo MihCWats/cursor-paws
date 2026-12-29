@@ -110,13 +110,13 @@ pub fn start_mouse_hook(app: AppHandle) {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetCursorInfo, GetCursorPos,
-        GetForegroundWindow, GetIconInfo, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, LoadCursorW,
-        SetWindowPos, SetWindowsHookExW, TranslateMessage, WindowFromPoint, CURSORINFO, CURSOR_SHOWING,
-        GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
+        GetForegroundWindow, GetGUIThreadInfo, GetIconInfo, GetLayeredWindowAttributes, GetMessageW, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
+        LoadCursorW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, TranslateMessage, WindowFromPoint,
+        CURSORINFO, CURSOR_SHOWING, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
         HCURSOR, HHOOK, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WS_CAPTION, WS_EX_LAYERED,
-        WS_EX_TRANSPARENT,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     unsafe fn desktop_name(desktop: HDESK) -> [u16; 64] {
@@ -265,6 +265,33 @@ pub fn start_mouse_hook(app: AppHandle) {
         false
     }
 
+    /// To open its tray menu, an app takes the keyboard with a window nobody sees. Returns that app, and whether the menu
+    /// is still open.
+    unsafe fn tray_menu() -> Option<(u32, bool)> {
+        let front = GetForegroundWindow();
+        if front.is_null() || IsWindowVisible(front) != 0 {
+            return None;
+        }
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(front, &mut pid);
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        (GetGUIThreadInfo(thread, &mut info) != 0).then_some((pid, info.flags & GUI_INMENUMODE != 0))
+    }
+
+    unsafe fn is_tray_menu_open() -> bool {
+        tray_menu().is_some_and(|(_, open)| open)
+    }
+
+    /// Gives the keyboard to a window that covers the screen on top of everything, like a screenshot tool.
+    unsafe fn pass_on_keyboard(pt: POINT, screen: (i32, i32, i32, i32)) {
+        let cover = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+        let on_top = !cover.is_null() && GetWindowLongPtrW(cover, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0;
+        if on_top && is_full_screen(cover, screen) {
+            SetForegroundWindow(cover);
+        }
+    }
+
     /// Whether a window has the whole screen to itself, like a video or a game. A maximized one still has its title bar.
     unsafe fn is_full_screen(hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
         let mut rc: RECT = std::mem::zeroed();
@@ -407,9 +434,11 @@ pub fn start_mouse_hook(app: AppHandle) {
         let mut last_activity = Instant::now();
         let mut last_check = Instant::now();
         let mut last_raise = Instant::now();
-        let mut above = std::ptr::null_mut(); // the window above ours that stays there, if any
+        let mut above = (std::ptr::null_mut(), 0); // the window above ours, and how often going up didn't get us past it
+        let mut covered_since: Option<Instant> = None;
         let mut last_cursor = (std::ptr::null_mut(), ("arrow", false));
         let mut shape = "arrow";
+        let mut in_tray_menu = false;
         // A full-screen video or game that hides the pointer has the screen to itself: the pet leaves until that is over, or
         // until you really use the mouse. Players show the pointer whenever you pause, skip or bump the mouse
         let mut pet_away = false;
@@ -528,7 +557,11 @@ pub fn start_mouse_hook(app: AppHandle) {
                 // Apps hide the pointer while you type. One that shows it again though the mouse hasn't moved was
                 // only nudged by the pet's window, see `Layer::new`
                 let still_typing = shape == "none" && typing.in_a_row > 0 && typing.moved == 0.0 && !crate::modes::is_compatible();
-                let next_shape = if blank && pet_away || still_typing { "none" } else { named };
+                let next_shape = match named {
+                    _ if in_tray_menu => "own",
+                    _ if blank && pet_away || still_typing => "none",
+                    _ => named,
+                };
                 if next_shape != shape {
                     shape = next_shape;
                     tell(&app, "pet-shape", shape);
@@ -541,12 +574,19 @@ pub fn start_mouse_hook(app: AppHandle) {
                 let resting = if last_activity.elapsed() > Duration::from_millis(1500) { 2 } else { 1 };
                 let windows = crate::modes::windows();
 
-                if last_raise.elapsed() >= Duration::from_millis(118 * resting) {
-                    last_raise = Instant::now();
+                if let Some((pet, pointer)) = windows.filter(|_| last_raise.elapsed() >= Duration::from_millis(118 * resting)) {
                     // Without the page the pointer has a window of its own, which goes up with the pet's and stays above.
-                    // Those two only go up when something new is above them, since that too nudges the app under the mouse
-                    let raise = windows.filter(|(pet, pointer)| pet == pointer || GetWindow(*pointer, GW_HWNDPREV) != above);
-                    if let Some((pet, pointer)) = raise {
+                    // Those two only go up when something is above them, since that too nudges the app under the mouse. What
+                    // is still there after two tries stays there; after one it may have opened just then
+                    let next = GetWindow(pointer, GW_HWNDPREV);
+                    let covered = !next.is_null() && (next != above.0 || above.1 < 2);
+                    covered_since = covered.then(|| covered_since.unwrap_or_else(Instant::now));
+                    // An open tray menu covers the pet, like everything else that opens from the taskbar. It takes a moment
+                    // to count as open
+                    let due = pet == pointer || covered_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(60));
+                    if due && !is_tray_menu_open() {
+                        last_raise = Instant::now();
+                        covered_since = None;
                         let alone = if pet == pointer { SWP_NOOWNERZORDER } else { 0 };
                         SetWindowPos(
                             pet,
@@ -557,7 +597,8 @@ pub fn start_mouse_hook(app: AppHandle) {
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | alone,
                         );
-                        above = GetWindow(pointer, GW_HWNDPREV);
+                        let next = GetWindow(pointer, GW_HWNDPREV);
+                        above = (next, if next == above.0 { above.1 + 1 } else { 1 });
                     }
                 }
 
@@ -565,7 +606,9 @@ pub fn start_mouse_hook(app: AppHandle) {
                     last_check = Instant::now();
                     let self_pid = std::process::id();
                     let cur_pt = POINT { x: prev_x, y: prev_y };
-                    let mut need_real_cursor = !is_our_desktop_shown() || windows.is_none();
+                    // Tray menus get the normal pointer, like everything else that opens from the taskbar
+                    in_tray_menu = is_tray_menu_open();
+                    let mut need_real_cursor = !is_our_desktop_shown() || windows.is_none() || in_tray_menu;
                     if let Some((_, pointer)) = windows {
                         need_real_cursor = need_real_cursor
                             || (prev_x != i32::MIN && is_cursor_occluded_by_higher_window(pointer, cur_pt, self_pid));
@@ -614,6 +657,11 @@ pub fn start_mouse_hook(app: AppHandle) {
                     }
 
                     crate::os_cursor::set_temp_suspended(need_real_cursor);
+                    // Our menu has closed but kept the keyboard. A screenshot tool that opened over it isn't allowed to take
+                    // it, so Esc wouldn't cancel the screenshot
+                    if tray_menu() == Some((self_pid, false)) {
+                        pass_on_keyboard(cur_pt, cur_mon);
+                    }
 
                     let hidden = shape == "none" && !blank || blank && last_activity.elapsed() > Duration::from_millis(2500);
                     if hidden {
